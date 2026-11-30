@@ -26,7 +26,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from . import feeds, render, score as scoring, x_sources, http
-from .store import _COMMON_ENTITIES, canonical_url, entity_tokens, title_key, utc_now  # noqa: F401
+from .store import _COMMON_ENTITIES, canonical_url, entity_tokens, outlet_name, title_key, utc_now  # noqa: F401
 
 REFERENCE_ROLE = "reference"
 
@@ -137,7 +137,7 @@ def story_view(store, story_id, references=None):
     carriers = store.story_carriers(story_id)
     primary = [(source, group) for source, group in carriers if source not in references]
     return {
-        "sources": max(len({source for source, _ in primary}), head["sources"] -
+        "sources": max(len({outlet_name(source) for source, _ in primary}), head["sources"] -
                        len({source for source, _ in carriers if source in references})),
         "groups": len({group for _, group in primary if group}),
         "reference": sorted({references[source] for source, _ in carriers

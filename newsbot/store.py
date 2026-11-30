@@ -164,6 +164,11 @@ def decode_extra(row):
     return row
 
 
+def outlet_name(source):
+    # HN search queries, front page and Show HN are views of the same outlet.
+    return "hacker_news" if source and source.startswith("hn_") else source
+
+
 def canonical_url(url):
     """Normalize a URL so the same article from different routes collapses."""
     if not url:
@@ -264,6 +269,7 @@ class Store:
         # from blocking the writer, and the busy timeout absorbs the rest.
         self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("outlet", 1, outlet_name, deterministic=True)
         self._lock = threading.RLock()
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
@@ -825,7 +831,7 @@ class Store:
         if not story_id:
             return {"sources": 0, "groups": 0, "sent_nid": None, "first_seen": None}
         row = self.db.execute(
-            """SELECT count(DISTINCT source) s,count(DISTINCT grp) g FROM (
+            """SELECT count(DISTINCT outlet(source)) s,count(DISTINCT grp) g FROM (
                 SELECT source,grp FROM story_items WHERE story_id=?
                 UNION ALL SELECT h.source,NULL FROM sightings h JOIN items i ON h.nid=i.nid WHERE i.story_id=?
             )""", (story_id,story_id)).fetchone()
@@ -845,16 +851,17 @@ class Store:
         if not canonical or not item.get("published"):
             return
         with self._lock, self.db:
-            row = self.db.execute(
-                "SELECT nid FROM items WHERE curl=? AND source_group='community' AND status='pending'",
-                (canonical,)).fetchone()
+            eligible = """source_group='community' AND sent_at IS NULL AND feedback IS NULL
+                          AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""
+            row = self.db.execute("SELECT nid FROM items WHERE curl=? AND " + eligible,
+                                  (canonical,)).fetchone()
             if not row:
                 return
             nid = row["nid"]
             updated = self.db.execute("""
-                UPDATE OR IGNORE items SET uid=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?
-                WHERE nid=? AND status='pending' AND source_group='community'
-            """, (item["uid"], item["source"], item.get("source_group"), item["title"],
+                UPDATE OR IGNORE items SET uid=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
+                                           status='pending',score=0
+                WHERE nid=? AND """ + eligible, (item["uid"], item["source"], item.get("source_group"), item["title"],
                   item["summary"], item["published"], json.dumps(item.get("extra") or {}), nid))
             if updated.rowcount:
                 # A previously judged HN headline has different evidence; its
@@ -883,8 +890,8 @@ class Store:
         if not story_id:
             return False
         row = self.db.execute("""
-            SELECT count(DISTINCT CASE WHEN julianday(ts)>=julianday('now','-1 hour') THEN source END),
-                   count(DISTINCT CASE WHEN julianday(ts)<julianday('now','-1 hour') THEN source END)
+            SELECT count(DISTINCT CASE WHEN julianday(ts)>=julianday('now','-1 hour') THEN outlet(source) END),
+                   count(DISTINCT CASE WHEN julianday(ts)<julianday('now','-1 hour') THEN outlet(source) END)
             FROM (
                 SELECT source,ts FROM story_items WHERE story_id=?
                 UNION ALL SELECT h.source,h.ts FROM sightings h JOIN items i ON i.nid=h.nid WHERE i.story_id=?

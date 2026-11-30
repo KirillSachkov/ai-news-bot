@@ -100,8 +100,13 @@ class ScienceNews(StoreCase):
                      "summary":"The group was formed on Monday. Rumors of a break remain unconfirmed." if publisher else ""}], None, {}
         cfg = dict(CFG, digest_mode=True, official_fallback=True, digest_items=2)
         with patch.object(pipeline, "fetch_source", side_effect=fetch):
-            stats = pipeline.collect(self.store, sources, cfg)
-        self.assertEqual((stats["new"], stats["seen"]), (1,1))
+            stats = pipeline.collect(self.store, sources[:1], cfg)
+            tip = self.store.pending()[0]
+            pipeline.set_verdict(self.store, tip["nid"], judged(2))
+            pipeline.select_due(self.store,sources,cfg,llm=FakeJudge())
+            self.assertEqual(self.status(tip["nid"]), "rejected")
+            later = pipeline.collect(self.store, sources[1:], cfg)
+        self.assertEqual((stats["new"], later["seen"]), (1,1))
         self.store.kv_set("editor_unavailable_at", iso())
         for title in ("Anthropic updates Claude", "OpenAI increases limits", "Google publishes Gemini"):
             self.add(title, verdict=judged(9,title))
@@ -110,6 +115,17 @@ class ScienceNews(StoreCase):
         self.assertEqual(len(picks), 2)
         chosen = next(row for _, _, row in picks if row["source"] == "cyberscoop")
         self.assertIn("remain unconfirmed", render.item_card(chosen))
+
+    def test_hn_search_views_do_not_multiply_attention(self):
+        sources = [{"name":name,"type":"hn_topic","group":"community"} for name in ("hn_proof","hn_hypothesis")]
+        def fetch(*args, **kwargs):
+            return [{"uid":"hn:1", "url":"https://example.org/proof", "title":"Mathematicians prove a conjecture",
+                     "published":iso(), "summary":""}], None, {}
+        with patch.object(pipeline,"fetch_source",side_effect=fetch):
+            pipeline.collect(self.store,sources,CFG)
+        story = self.store.pending()[0]["story_id"]
+        self.assertEqual(pipeline.story_view(self.store,story)["sources"], 1)
+        self.assertFalse(self.store.accelerating(story))
 
     def test_explicit_zero_repeat_budget_is_preserved_when_paced(self):
         sent = self.add("Prior story", verdict=judged(8))

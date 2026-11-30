@@ -111,6 +111,13 @@ CREATE TABLE IF NOT EXISTS story_items (
 );
 CREATE INDEX IF NOT EXISTS idx_story_items_nid ON story_items(nid);
 
+CREATE TABLE IF NOT EXISTS control_events (
+    url TEXT PRIMARY KEY, day TEXT NOT NULL, reference TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sightings (
+    nid INTEGER NOT NULL, source TEXT NOT NULL, ts TEXT NOT NULL,
+    PRIMARY KEY(nid,source)
+);
 CREATE TABLE IF NOT EXISTS observations (
     uid TEXT NOT NULL, ts TEXT NOT NULL, points INTEGER NOT NULL,
     PRIMARY KEY (uid, ts)
@@ -137,7 +144,7 @@ MIGRATIONS = (
 )
 
 _TRACKING_PARAMS = re.compile(
-    r"^(utm_|fbclid|gclid|yclid|mc_cid|mc_eid|igshid|ref|ref_src|source|"
+    r"^(utm_[a-z0-9_]+|fbclid|gclid|yclid|mc_cid|mc_eid|igshid|ref|ref_src|source|"
     r"cmpid|ocid|spm|si|s|t|at_medium|at_campaign)$",
     re.I,
 )
@@ -271,6 +278,11 @@ class Store:
             except sqlite3.OperationalError:
                 pass  # column or index already present
         self.db.commit()
+        if not self.kv_get("canonical_utm_v2"):
+            with self.db:
+                for row in self.db.execute("SELECT nid,url FROM items WHERE lower(curl) LIKE '%utm_%'"):
+                    self.db.execute("UPDATE items SET curl=? WHERE nid=?", (canonical_url(row["url"]),row["nid"]))
+                self.db.execute("INSERT OR REPLACE INTO kv VALUES ('canonical_utm_v2','1')")
 
     # ------------------------------------------------------------------ items
     def add_item(self, item, score_row=None):
@@ -423,6 +435,44 @@ class Store:
             else:
                 self.db.execute("UPDATE items SET status=? WHERE nid=?", (status, nid))
             self.db.commit()
+
+    def reserve_digest(self, rows, day=None):
+        nids = [row["nid"] for row in rows]
+        if not nids:
+            return False
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.kv_get("digest_inflight") or (day and self.kv_get("last_digest_day") == day):
+                return False
+            ids = ",".join("?" for _ in nids)
+            count = self.db.execute("SELECT count(*) FROM items WHERE status='pending' AND nid IN (" + ids + ")",
+                                    nids).fetchone()[0]
+            if count != len(nids):
+                return False
+            self.db.execute("UPDATE items SET status='digest_sending' WHERE nid IN (" + ids + ")", nids)
+            self.db.execute("INSERT OR REPLACE INTO kv VALUES ('digest_inflight',?)",
+                            (json.dumps({"ids":nids,"day":day}),))
+        return True
+
+    def finish_digest(self, delivered):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            raw = self.kv_get("digest_inflight")
+            if not raw:
+                return
+            attempt = json.loads(raw)
+            stamp = utc_now()
+            for nid in attempt["ids"]:
+                if not delivered:
+                    self.db.execute("UPDATE items SET status='pending' WHERE nid=?", (nid,))
+                    continue
+                self.db.execute("UPDATE items SET status='sent',sent_at=? WHERE nid=?", (stamp,nid))
+                self.db.execute("INSERT INTO sends(ts,nid,kind) VALUES (?,?,'digest')",(stamp,nid))
+                self.db.execute("UPDATE stories SET sent_nid=?,sent_at=? WHERE story_id="
+                                "(SELECT story_id FROM items WHERE nid=?) AND sent_nid IS NULL",(nid,stamp,nid))
+            if delivered and attempt["day"]:
+                self.db.execute("INSERT OR REPLACE INTO kv VALUES ('last_digest_day',?)", (attempt["day"],))
+            self.db.execute("DELETE FROM kv WHERE k='digest_inflight'")
 
     def mark_all_pending_dropped(self, reason="bootstrap"):
         self.db.execute(
@@ -747,8 +797,10 @@ class Store:
         if not story_id:
             return {"sources": 0, "groups": 0, "sent_nid": None, "first_seen": None}
         row = self.db.execute(
-            "SELECT COUNT(DISTINCT source) s, COUNT(DISTINCT grp) g "
-            "FROM story_items WHERE story_id=?", (story_id,)).fetchone()
+            """SELECT count(DISTINCT source) s,count(DISTINCT grp) g FROM (
+                SELECT source,grp FROM story_items WHERE story_id=?
+                UNION ALL SELECT h.source,NULL FROM sightings h JOIN items i ON h.nid=i.nid WHERE i.story_id=?
+            )""", (story_id,story_id)).fetchone()
         head = self.db.execute(
             "SELECT sent_nid, first_seen FROM stories WHERE story_id=?",
             (story_id,)).fetchone()
@@ -758,6 +810,36 @@ class Store:
             "sent_nid": head["sent_nid"] if head else None,
             "first_seen": head["first_seen"] if head else None,
         }
+
+    def record_sighting(self, item, source):
+        canonical = canonical_url(item.get("url"))
+        self.db.execute("""
+            INSERT OR IGNORE INTO sightings(nid,source,ts)
+            SELECT nid,?,? FROM items WHERE uid=? OR (curl=? AND curl!='') ORDER BY nid LIMIT 1
+        """, (source, utc_now(), item["uid"], canonical))
+        self.db.commit()
+
+    def control_results(self):
+        return self.db.execute("""
+            SELECT c.url,c.day,c.reference,min(i.discovered) found,
+                   min(coalesce(i.sent_at,s.sent_at)) delivered
+              FROM control_events c LEFT JOIN items i ON i.curl=c.url OR i.url=c.url
+              LEFT JOIN stories s ON i.story_id=s.story_id
+             WHERE c.day>=date('now','+3 hours','-6 days') GROUP BY c.url ORDER BY c.day DESC""").fetchall()
+
+    def accelerating(self, story_id):
+        """Multiple new outlets in an hour versus their previous five-hour pace."""
+        if not story_id:
+            return False
+        row = self.db.execute("""
+            SELECT count(DISTINCT CASE WHEN julianday(ts)>=julianday('now','-1 hour') THEN source END),
+                   count(DISTINCT CASE WHEN julianday(ts)<julianday('now','-1 hour') THEN source END)
+            FROM (
+                SELECT source,ts FROM story_items WHERE story_id=?
+                UNION ALL SELECT h.source,h.ts FROM sightings h JOIN items i ON i.nid=h.nid WHERE i.story_id=?
+            ) WHERE julianday(ts)>=julianday('now','-6 hours')
+        """, (story_id,story_id)).fetchone()
+        return row[0] >= 2 and row[0] > row[1] / 5
 
     def story_carriers(self, story_id):
         """(source, group) pairs carrying a story."""
@@ -773,7 +855,7 @@ class Store:
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(hours=hours)).isoformat(timespec="seconds")
         rows = self.db.execute(
-            "SELECT nid, title, summary, source, story_id, sent_at FROM items "
+            "SELECT nid, title, summary, source, source_group, url, story_id, sent_at FROM items "
             "WHERE status='sent' AND sent_at >= ? ORDER BY sent_at DESC LIMIT ?",
             (cutoff, limit)).fetchall()
         return [dict(r) for r in rows]

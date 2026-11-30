@@ -137,7 +137,8 @@ def story_view(store, story_id, references=None):
     carriers = store.story_carriers(story_id)
     primary = [(source, group) for source, group in carriers if source not in references]
     return {
-        "sources": len({source for source, _ in primary}),
+        "sources": max(len({source for source, _ in primary}), head["sources"] -
+                       len({source for source, _ in carriers if source in references})),
         "groups": len({group for _, group in primary if group}),
         "reference": sorted({references[source] for source, _ in carriers
                              if source in references}),
@@ -213,11 +214,29 @@ def recent_entry(row, verdict):
     }
 
 
+def restricted(row, cfg):
+    if not cfg.get("independent_sources_only"):
+        return False
+    from urllib.parse import urlsplit
+    try:
+        host = (urlsplit(row.get("url") or "").hostname or "").lower()
+    except ValueError:
+        return True
+    if row.get("source") in cfg.get("inactive_owner_sources", ()):
+        return True
+    if row.get("source_group") == "publisher" and str(row.get("source", "")).startswith("publisher:"):
+        return row["source"] not in {"publisher:%s" % c for c in cfg.get("authorized_channel_ids", [])}
+    return (str(row.get("source", "")).startswith(("tg_", "x_"))
+            or row.get("source_group") in {"x", "telegram"}
+            or any(host == d or host.endswith("." + d) for d in
+                   ("x.com", "twitter.com", "t.me", "telegram.me", "xcancel.com")))
+
+
 def recent_sent(store, cfg):
     """What the operator got in the repeat window, newest first."""
     hours = float(cfg.get("dedup_window_hours", 96))
     return [recent_entry(row, get_verdict(store, row["nid"]))
-            for row in store.sent_since(hours)]
+            for row in store.sent_since(hours) if not restricted(row, cfg)]
 
 
 def _names_nothing_new(mine, theirs, minimum=3):
@@ -302,7 +321,8 @@ def check_repeats(store, sources, cfg, llm, limit=None):
     for row in store.pending(limit=int(cfg.get("pending_scan_limit", 300))):
         if attempts.get(row["nid"], {}).get("failures", 0) >= max_failures:
             continue
-        if row["source"] in references or too_old_to_send(row, cfg):
+        if ((row.get("extra") or {}).get("price_change") or restricted(row, cfg)
+                or row["source"] in references or too_old_to_send(row, cfg)):
             continue
         verdict = get_verdict(store, row["nid"])
         if needs_judgement(verdict, llm) or repeat_state(store, row["nid"], last_id):
@@ -333,6 +353,8 @@ def check_repeats(store, sources, cfg, llm, limit=None):
                 with http.request_budget(remaining):
                     index = llm.same_story(row, verdict, recent)
             except Exception as exc:
+                if not is_item_fault(exc):
+                    store.kv_set("editor_unavailable_at", utc_now())
                 # A failed response is not a verified clear answer. Retry on
                 # the next cycle; never store a false negative for this feed.
                 increment = 1 if is_item_fault(exc) else 0
@@ -403,6 +425,9 @@ def too_old_to_send(item, cfg):
 def fetch_source(source, etag=None, last_modified=None):
     """Fetch one source. Returns (items, error, validators)."""
     kind = source.get("type")
+    if kind == "pricing":
+        from .pricing import snapshot
+        return [], None, {"prices":snapshot(source)}
     if kind == "x_html":
         from . import x_html
         items, error = x_html.collect(source)
@@ -443,6 +468,12 @@ def collect(store, sources, cfg, verbose=False):
                     source, etag=state.get("etag"), last_modified=state.get("last_modified"))
         except Exception as exc:
             items, error, validators = [], "%s: %s" % (type(exc).__name__, exc), {}
+        if source.get("type") == "pricing" and not error:
+            from .pricing import changes
+            try:
+                items = changes(store, source, validators["prices"])
+            except Exception as exc:
+                items, error = [], str(exc)
         if validators.get("not_modified"):
             # The server says nothing changed; stop here instead of re-parsing.
             stats["ok"] += 1
@@ -469,6 +500,12 @@ def collect(store, sources, cfg, verbose=False):
         stats["fetched"] += len(items)
         fresh = 0
         for item in items:
+            if (item.get("extra") or {}).get("price_change"):
+                stats["new"] += 1
+                fresh += 1
+                continue
+            if restricted(dict(item, source=name, source_group=source.get("group")), cfg):
+                continue
             store.observed_item(item, source)
             if not is_fresh_enough(item, cfg):
                 stats["old"] += 1
@@ -478,6 +515,7 @@ def collect(store, sources, cfg, verbose=False):
             item["source"] = name
             item["source_group"] = source.get("group")
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
+                store.record_sighting(item, name)
                 stats["seen"] += 1
                 store.backfill_links(item["uid"], (item.get("extra") or {}).get("links"))
                 continue
@@ -545,17 +583,24 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     cycle_budget = float(cfg.get("llm_cycle_budget_seconds", 35))
     judge_budget = cycle_budget-min(10, cycle_budget/3)
 
+    from .preferences import rules, priority
+    user_rules = rules(store)
     scored = []
     for row in pending:
+        if (row.get("extra") or {}).get("price_change"):
+            store.set_score(row["nid"], 9)
+            continue
         if too_old_to_send(row, cfg):
             store.mark(row["nid"], "stale")
             continue
-        if row["source"] in references:
+        if restricted(row, cfg) or row["source"] in references:
             # Collected before the source became a reference channel.
             store.mark(row["nid"], "signal")
             continue
         source_cfg = index.get(row["source"], {"weight": 1.0})
         value, reasons, keywords = scoring.score_item(row, source_cfg, weights, cfg=cfg)
+        mode = priority(user_rules, row)
+        value += {"less": -3, "more": 2, "urgent": 3}.get(mode, 0)
         store.set_score(row["nid"], value)
         row["score"] = value
         row["_reasons"] = reasons
@@ -598,6 +643,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                         verdict = llm.judge(row, group=row.get("source_group"))
                 except Exception as exc:
                     llm_errors += 1
+                    if not is_item_fault(exc):
+                        store.kv_set("editor_unavailable_at", utc_now())
                     if verbose:
                         print("  [!] llm failed for nid=%s: %s" % (row["nid"], exc))
                     if is_item_fault(exc):
@@ -611,6 +658,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                     continue
                 api_errors_in_a_row = 0
                 if verdict is not None:
+                    if store.kv_get("editor_unavailable_at"):
+                        store.kv_set("editor_unavailable_at", "")
                     set_verdict(store, row["nid"], verdict)
             if verdict:
                 judged += 1
@@ -650,10 +699,19 @@ def effective_score(row, store, cfg, stats=None, verdict=None, references=None):
     reference channel carrying it is the measure of "it is on format".
     """
     value = base_score(row, store, cfg, verdict=verdict)
+    if verdict:
+        from .preferences import rules, priority
+        mode = priority(rules(store), row)
+        value += {"less":-3, "more":1, "urgent":2}.get(mode, 0)
+        if cfg.get("learning"):
+            learned = store.weights().get("rubric", {}).get(verdict.get("rubric"), (0, 0))[0]
+            value += max(-1, min(1, learned))
     if stats is None:
         stats = story_view(store, row.get("story_id"), references)
     if stats.get("groups", 0) >= int(cfg.get("corroboration_min_groups", 2)):
         value += float(cfg.get("corroboration_bonus", 0.5))
+    if cfg.get("digest_mode") and stats.get("sources", 0) >= 2 and store.accelerating(row.get("story_id")):
+        value += 1
     if stats.get("reference"):
         value += float(cfg.get("reference_bonus", 1.0))
     return value
@@ -727,7 +785,7 @@ def is_breaking_now(value, base_value, row, cfg, weights, stats, age, verdict):
     return confirmed and base_value >= float(cfg.get("breaking_corroborated_score", 8.0))
 
 
-def select_due(store, sources, cfg, force=False, dry=False, llm=None):
+def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=False):
     """Pick the items to deliver right now under the anti-spam budget.
 
     Makes no network calls: it runs in the Telegram thread. With dry=True
@@ -737,7 +795,10 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None):
     weights = store.weights() if cfg.get("learning", True) else {}
     references = reference_channels(sources)
     editor_on = llm is not None and getattr(llm, "enabled", False)
+    index = source_index(sources)
     require_verdict = editor_on and cfg.get("require_verdict", True)
+    last_error = item_age_hours({"published": store.kv_get("editor_unavailable_at")})
+    degraded = last_error is not None and last_error < 1
     min_score = float(cfg.get("min_score", 7.0))
     reject_below = float(cfg.get("reject_below", 5.0))
     max_per_hour = int(cfg.get("max_per_hour", 1))
@@ -758,6 +819,12 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None):
     if _sends_last_day(store, "breaking") >= max_breaking_day:
         breaking_budget = 0
 
+    if cfg.get("digest_mode"):
+        normal_budget = int(cfg.get("digest_items", 5)) if digest else 0
+        if digest:
+            normal_budget = min(normal_budget, max(0, max_per_day - _sends_last_day(store, "digest")))
+            breaking_budget = 0
+
     # Both gaps are carried through the loop and reset on every pick, so a batch
     # cannot fire several messages back to back the way it used to.
     gap = _seconds_since_last(store)
@@ -769,9 +836,11 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None):
     reasons = {"normal_budget": normal_budget, "breaking_budget": breaking_budget,
                "waiting_editor": 0, "below_threshold": 0, "waiting_repeat": 0,
                "candidates": 0, "gap_minutes": round(gap/60, 1)}
+    from .preferences import rules, priority
+    user_rules = rules(store)
     candidates = []
     for row in pending:
-        if row["source"] in references:
+        if restricted(row, cfg) or row["source"] in references:
             # Collected before the source became a reference channel.
             if not dry:
                 store.mark(row["nid"], "signal")
@@ -789,7 +858,12 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None):
                 if not dry:
                     store.mark(row["nid"], "rejected")
                 continue
-        if require_verdict and unseen:
+        source_cfg = index.get(row["source"], {})
+        trusted = bool(source_cfg.get("official")) and not restricted(row, cfg)
+        template = trusted and (row.get("extra") or {}).get("price_change")
+        fallback = trusted and (template or (cfg.get("official_fallback") and degraded
+                                and row.get("score", 0) >= min_score))
+        if require_verdict and unseen and not fallback:
             # The editor has not seen it yet, or saw it under an older profile:
             # it waits for the judge instead of slipping through on heuristics.
             reasons["waiting_editor"] += 1
@@ -802,14 +876,17 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None):
             continue
         base = base_score(row, store, cfg, verdict=verdict)
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
+        mode = priority(user_rules, row)
+        if template:
+            value = max(value, min_score)
         if value < min_score:
             reasons["below_threshold"] += 1
             continue
-        if matches_recent(row, verdict, recent):
+        if not template and matches_recent(row, verdict, recent):
             if not dry:
                 store.mark(row["nid"], "duplicate")
             continue
-        if editor_on and recent:
+        if editor_on and recent and not fallback:
             state = repeat_state(store, row["nid"], last_id)
             if state is None:
                 # The collection thread has not asked the editor since the last
@@ -822,6 +899,10 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None):
                 continue
         age = item_age_hours(row)
         breaking = is_breaking_now(value, base, row, cfg, weights, stats, age, verdict)
+        if (template or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
+            breaking = True
+        if mode in ("less", "digest"):
+            breaking = False
         candidates.append((value, breaking, row, verdict))
     candidates.sort(key=lambda entry: (entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
@@ -838,8 +919,8 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None):
         # Belt and braces: clustering handles the cross-language case, this
         # catches near-identical headlines that never shared a proper name. Not
         # marked: the item it repeats is only chosen, not delivered yet.
-        if similar_to_any(row.get("title") or "", chosen_titles) or \
-                matches_recent(row, verdict, chosen_entries):
+        if not (row.get("extra") or {}).get("price_change") and (similar_to_any(row.get("title") or "", chosen_titles) or \
+                matches_recent(row, verdict, chosen_entries)):
             continue
         if breaking and breaking_budget > 0:
             if gap_breaking < breaking_gap and not force:
@@ -848,7 +929,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None):
         elif normal_budget > 0:
             # A breaking story that finds its lane spent still competes for an
             # ordinary slot instead of being dropped on the floor.
-            if gap < min_gap and not force:
+            if gap < min_gap and not (force or digest):
                 continue
             lane = "news"
         else:

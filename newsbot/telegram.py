@@ -19,6 +19,10 @@ class TelegramError(RuntimeError):
     pass
 
 
+class RejectedMessage(TelegramError):
+    """Telegram explicitly rejected a request; no message was delivered."""
+
+
 class Telegram:
     def __init__(self, token, timeout=35):
         if not token:
@@ -47,6 +51,10 @@ class Telegram:
                 except Exception:
                     pass
                 last_error = "HTTP %s %s" % (exc.code, detail)
+                if method == "sendMessage" and 400 <= exc.code < 500 and exc.code != 429:
+                    raise RejectedMessage("%s: %s" % (method, last_error))
+                if method == "sendMessage" and exc.code >= 500:
+                    raise TelegramError("%s: %s" % (method, last_error))
                 if exc.code == 429 or exc.code >= 500:
                     retry_after = 3
                     try:
@@ -56,9 +64,13 @@ class Telegram:
                     if attempt < 2:
                         time.sleep(min(retry_after, 20))
                         continue
+                if exc.code == 429 and method == "sendMessage":
+                    raise RejectedMessage("%s: %s" % (method, last_error))
                 raise TelegramError("%s: %s" % (method, last_error))
             except Exception as exc:
                 last_error = "%s: %s" % (type(exc).__name__, exc)
+                if method == "sendMessage":
+                    raise TelegramError("%s: %s" % (method, last_error)) from exc
                 if attempt < 2:
                     time.sleep(1.5 * (attempt + 1))
                     continue
@@ -70,7 +82,7 @@ class Telegram:
 
     def get_updates(self, offset=None, timeout=25):
         payload = {"timeout": timeout, "allowed_updates":
-                   ["message", "callback_query"]}
+                   ["message", "callback_query", "channel_post"]}
         if offset is not None:
             payload["offset"] = offset
         return self.call("getUpdates", **payload)

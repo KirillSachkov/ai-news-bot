@@ -106,6 +106,22 @@ class LLMError(RuntimeError):
     pass
 
 
+def configured_editor(store, profile, cfg):
+    provider = os.getenv("LLM_PROVIDER") or ("aitunnel" if os.getenv("AITUNNEL_API_KEY") else "deepseek")
+    if provider not in {"aitunnel", "deepseek"}:
+        raise ValueError("LLM_PROVIDER must be aitunnel or deepseek")
+    if provider == "deepseek":
+        return DeepSeek(store=store, profile=profile)
+    editor = DeepSeek(api_key=os.getenv("AITUNNEL_API_KEY", ""), store=store, profile=profile,
+                      base_url=os.getenv("AITUNNEL_BASE_URL") or "https://api.aitunnel.ru/v1",
+                      model=os.getenv("AITUNNEL_MODEL") or "deepseek-v4.1-flash", max_tokens=650)
+    editor.provider = provider
+    editor.daily_calls = int(cfg.get("editor_daily_calls", 60))
+    editor.monthly_tokens = int(cfg.get("editor_monthly_tokens", 4000000))
+    editor._resolved = editor.model
+    return editor
+
+
 def _now():
     return datetime.now(timezone.utc)
 
@@ -113,7 +129,8 @@ def _now():
 class DeepSeek:
     def __init__(self, api_key=None, base_url=None, model=None, timeout=45,
                  max_tokens=900, thinking=False, store=None, profile=None):
-        self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY") or ""
+        self.provider = "deepseek"
+        self.api_key = (os.environ.get("DEEPSEEK_API_KEY") or "") if api_key is None else api_key
         self.base_url = (base_url or os.environ.get("DEEPSEEK_BASE_URL")
                          or DEFAULT_BASE_URL).rstrip("/")
         self.model = model or os.environ.get("DEEPSEEK_MODEL") or DEFAULT_MODEL
@@ -170,7 +187,27 @@ class DeepSeek:
             """CREATE TABLE IF NOT EXISTS llm_usage (
                    day TEXT PRIMARY KEY, calls INTEGER, tokens_in INTEGER,
                    tokens_out INTEGER)""")
+        self.store.db.execute("""CREATE TABLE IF NOT EXISTS editor_requests
+            (id INTEGER PRIMARY KEY, day TEXT NOT NULL, tokens INTEGER NOT NULL)""")
+        self.store.db.execute("CREATE INDEX IF NOT EXISTS editor_requests_day ON editor_requests(day)")
+        self.store.db.execute("""CREATE TABLE IF NOT EXISTS editor_charges
+            (request INTEGER PRIMARY KEY, cost_rub REAL NOT NULL)""")
         self.store.db.commit()
+
+    def reserve_request(self, messages):
+        # A UTF-8 byte per token bounds ordinary tokenization from above.
+        # Keep the reservation for timeouts and crashes: billing is then unknown.
+        reserve = len(json.dumps(messages, ensure_ascii=False).encode()) + self.max_tokens + 128
+        day = _now().date().isoformat()
+        with self.store.db:
+            cursor = self.store.db.execute("""
+                INSERT INTO editor_requests(day,tokens)
+                SELECT ?,? WHERE (SELECT count(*) FROM editor_requests WHERE day=?) < ?
+                AND (SELECT coalesce(sum(tokens),0) FROM editor_requests WHERE day>=?) + ? <= ?
+            """, (day, reserve, day, self.daily_calls, day[:7] + "-01", reserve, self.monthly_tokens))
+        if not cursor.rowcount:
+            raise LLMError("editor budget exhausted")
+        return cursor.lastrowid
 
     @property
     def enabled(self):
@@ -184,7 +221,7 @@ class DeepSeek:
         are hashed: a verdict formed under an older profile carries a different
         tag and the pipeline asks again instead of trusting it.
         """
-        blob = ("%s\n%s" % (SYSTEM_PROMPT, self.profile)).encode("utf-8")
+        blob = ("%s\n%s\n%s\n%s" % (self.provider, self.model, self.system_prompt(), self.base_url)).encode("utf-8")
         return hashlib.sha1(blob).hexdigest()[:8]
 
     def cached(self, uid):
@@ -228,7 +265,13 @@ class DeepSeek:
         row = self.store.db.execute(
             "SELECT * FROM llm_usage WHERE day=?",
             (_now().strftime("%Y-%m-%d"),)).fetchone()
-        return dict(row) if row else {"calls": 0, "tokens_in": 0, "tokens_out": 0}
+        result = dict(row) if row else {"calls": 0, "tokens_in": 0, "tokens_out": 0}
+        result["attempts"] = self.store.db.execute("SELECT count(*) FROM editor_requests WHERE day=?",
+                                                    (_now().date().isoformat(),)).fetchone()[0]
+        result["cost_rub"] = self.store.db.execute(
+            "SELECT coalesce(sum(cost_rub),0) FROM editor_charges JOIN editor_requests "
+            "ON request=editor_requests.id WHERE day=?", (_now().date().isoformat(),)).fetchone()[0]
+        return result
 
     # ------------------------------------------------------------------- http
     def models(self):
@@ -259,9 +302,11 @@ class DeepSeek:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
-        if not self.thinking:
+        if self.provider == "deepseek" and not self.thinking:
             payload["thinking"] = {"type": "disabled"}
 
+        if self.provider == "aitunnel" and not self.thinking:
+            payload["reasoning"] = {"enabled":False}
         data = json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             self.base_url + "/chat/completions", data=data,
@@ -272,11 +317,19 @@ class DeepSeek:
             })
         last_error = None
         for attempt in range(3):
+            reservation = self.reserve_request(messages) if self.provider == "aitunnel" else None
             try:
                 with urllib.request.urlopen(request, timeout=remaining_timeout(self.timeout)) as response:
                     body = json.loads(read_body(response, self.timeout).decode("utf-8", "replace"))
                 usage = body.get("usage") or {}
                 content = (body.get("choices") or [{}])[0].get("message", {}).get("content", "")
+                if reservation and usage.get("prompt_tokens") and usage.get("completion_tokens") is not None:
+                    total = int(usage["prompt_tokens"]) + int(usage["completion_tokens"])
+                    self.store.db.execute("UPDATE editor_requests SET tokens=? WHERE id=?", (total, reservation))
+                    cost = usage.get("cost_rub")
+                    if isinstance(cost, (int, float)) and cost >= 0:
+                        self.store.db.execute("INSERT INTO editor_charges VALUES (?,?)", (reservation,cost))
+                    self.store.db.commit()
                 self.record_usage(int(usage.get("prompt_tokens") or 0),
                                   int(usage.get("completion_tokens") or 0))
                 return content, int(usage.get("prompt_tokens") or 0), \
@@ -309,7 +362,10 @@ class DeepSeek:
         merely names the same lab. The profile lives in editorial.md so it can
         be tuned without touching code.
         """
-        return SYSTEM_PROMPT.replace("{editorial}", self.profile or DEFAULT_EDITORIAL)
+        from .preferences import rules
+        preferences = "\n".join(r["text"] for r in rules(self.store))
+        return SYSTEM_PROMPT.replace("{editorial}", self.profile or DEFAULT_EDITORIAL) + (
+            "\nПриоритетные пожелания читателя:\n" + preferences if preferences else "")
 
     def judge(self, item, group=None, use_cache=True):
         """Return the editorial verdict dict, or None if the LLM is unavailable."""

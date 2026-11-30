@@ -7,7 +7,8 @@
       "weight": 1.6,
       "url": "https://openai.com/news/rss.xml",
       "limit": 40,
-      "tier": "fast"
+      "tier": "fast",
+      "official": true
     },
     {
       "name": "deepmind_blog",
@@ -16,7 +17,8 @@
       "weight": 1.5,
       "url": "https://deepmind.google/blog/rss.xml",
       "limit": 30,
-      "tier": "fast"
+      "tier": "fast",
+      "official": true
     },
     {
       "name": "hf_blog",
@@ -25,7 +27,8 @@
       "weight": 1.3,
       "url": "https://huggingface.co/blog/feed.xml",
       "limit": 30,
-      "tier": "fast"
+      "tier": "fast",
+      "official": true
     },
     {
       "name": "google_ai_blog",
@@ -307,7 +310,8 @@
       "channel": "codecamp",
       "limit": 15,
       "tier": "fast",
-      "note": "канал-ориентир: посты не отправляются, а подтверждают сюжеты (reference_bonus)"
+      "note": "канал-ориентир: посты не отправляются, а подтверждают сюжеты (reference_bonus)",
+      "enabled": false
     },
     {
       "name": "tg_data_secrets",
@@ -318,7 +322,8 @@
       "channel": "data_secrets",
       "limit": 15,
       "tier": "fast",
-      "note": "канал-ориентир: посты не отправляются, а подтверждают сюжеты (reference_bonus)"
+      "note": "канал-ориентир: посты не отправляются, а подтверждают сюжеты (reference_bonus)",
+      "enabled": false
     },
     {
       "name": "tg_ai_newz",
@@ -326,7 +331,8 @@
       "group": "telegram",
       "weight": 1.1,
       "channel": "ai_newz",
-      "limit": 15
+      "limit": 15,
+      "enabled": false
     },
     {
       "name": "tg_seeallochnaya",
@@ -334,14 +340,16 @@
       "group": "telegram",
       "weight": 1.0,
       "channel": "seeallochnaya",
-      "limit": 15
+      "limit": 15,
+      "enabled": false
     },
     {
       "name": "x_miner",
       "type": "x_miner",
       "group": "x",
       "weight": 1.1,
-      "limit": 6
+      "limit": 6,
+      "enabled": false
     },
     {
       "name": "x_openai",
@@ -352,7 +360,8 @@
       "limit": 6,
       "discovery": [
         "xcancel"
-      ]
+      ],
+      "enabled": false
     },
     {
       "name": "x_anthropic",
@@ -363,7 +372,8 @@
       "limit": 6,
       "discovery": [
         "xcancel"
-      ]
+      ],
+      "enabled": false
     },
     {
       "name": "x_googledeepmind",
@@ -374,7 +384,8 @@
       "limit": 6,
       "discovery": [
         "xcancel"
-      ]
+      ],
+      "enabled": false
     },
     {
       "name": "x_huggingface",
@@ -385,7 +396,8 @@
       "limit": 6,
       "discovery": [
         "xcancel"
-      ]
+      ],
+      "enabled": false
     },
     {
       "name": "bsky_karpathy",
@@ -464,7 +476,8 @@
       "group": "community",
       "weight": 1.0,
       "url": "https://www.reddit.com/r/LocalLLaMA/.rss",
-      "limit": 25
+      "limit": 25,
+      "enabled": false
     },
     {
       "name": "lobsters_ai",
@@ -489,7 +502,8 @@
       "weight": 1.2,
       "channel": "cryptoEssay",
       "limit": 15,
-      "tier": "fast"
+      "tier": "fast",
+      "enabled": false
     },
     {
       "name": "github_rising",
@@ -541,7 +555,8 @@
       "limit": 20,
       "channel": "metarhia",
       "editorial_lane": "practical",
-      "freshness_hours": 48
+      "freshness_hours": 48,
+      "enabled": false
     },
     {
       "name": "gh_claude_code",
@@ -552,7 +567,8 @@
       "url": "https://github.com/anthropics/claude-code/releases.atom",
       "editorial_lane": "practical",
       "freshness_hours": 48,
-      "title_prefix": "Claude Code"
+      "title_prefix": "Claude Code",
+      "official": true
     },
     {
       "name": "gh_uv",
@@ -573,7 +589,8 @@
       "limit": 25,
       "url": "https://www.reddit.com/r/ClaudeAI/new/.rss?limit=25",
       "editorial_lane": "practical",
-      "freshness_hours": 48
+      "freshness_hours": 48,
+      "enabled": false
     },
     {
       "name": "matt_aihero",
@@ -604,7 +621,8 @@
       "limit": 10,
       "editorial_lane": "practical",
       "freshness_hours": 48,
-      "note": "Публичный preview X, ограниченный хвост; pinned и цитаты не меняют дату исходного поста."
+      "note": "Публичный preview X, ограниченный хвост; pinned и цитаты не меняют дату исходного поста.",
+      "enabled": false
     },
     {
       "name": "x_html_hamelhusain",
@@ -615,7 +633,8 @@
       "limit": 10,
       "editorial_lane": "practical",
       "freshness_hours": 48,
-      "note": "Публичный preview X, ограниченный хвост; pinned и цитаты не меняют дату исходного поста."
+      "note": "Публичный preview X, ограниченный хвост; pinned и цитаты не меняют дату исходного поста.",
+      "enabled": false
     },
     {
       "name": "x_html_mattpocockuk",
@@ -626,7 +645,163 @@
       "limit": 10,
       "editorial_lane": "practical",
       "freshness_hours": 48,
-      "note": "Публичный preview X, ограниченный хвост; pinned и цитаты не меняют дату исходного поста."
+      "note": "Публичный preview X, ограниченный хвост; pinned и цитаты не меняют дату исходного поста.",
+      "enabled": false
+    },
+    {
+      "name": "codex_product",
+      "type": "rss",
+      "group": "product",
+      "url": "https://developers.openai.com/codex/changelog/rss.xml",
+      "title_prefix": "Codex",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "codex_releases",
+      "type": "rss",
+      "group": "product",
+      "url": "https://github.com/openai/codex/releases.atom",
+      "title_prefix": "Codex CLI",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "cursor_changelog",
+      "type": "rss",
+      "group": "product",
+      "url": "https://cursor.com/changelog/rss.xml",
+      "title_prefix": "Cursor",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "copilot_changelog",
+      "type": "rss",
+      "group": "product",
+      "url": "https://github.blog/changelog/label/copilot/feed/",
+      "title_prefix": "GitHub Copilot",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "gemini_cli",
+      "type": "rss",
+      "group": "product",
+      "url": "https://github.com/google-gemini/gemini-cli/releases.atom",
+      "title_prefix": "Gemini CLI",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "t3_code",
+      "type": "rss",
+      "group": "product",
+      "url": "https://github.com/pingdotgg/t3code/releases.atom",
+      "title_prefix": "T3 Code",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "caveman_docs",
+      "type": "rss",
+      "group": "product",
+      "url": "https://github.com/JuliusBrussee/caveman/commits/main/docs/technical/trim-2.md.atom",
+      "title_prefix": "Caveman",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "opencode_releases",
+      "type": "rss",
+      "group": "product",
+      "url": "https://github.com/anomalyco/opencode/releases.atom",
+      "title_prefix": "OpenCode",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "anthropic_status",
+      "type": "rss",
+      "group": "product",
+      "url": "https://status.claude.com/history.atom",
+      "title_prefix": "Claude status",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "openai_status",
+      "type": "rss",
+      "group": "product",
+      "url": "https://status.openai.com/history.atom",
+      "title_prefix": "OpenAI status",
+      "weight": 1.8,
+      "limit": 8,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "cursor_prices",
+      "type": "pricing",
+      "group": "pricing",
+      "url": "https://cursor.com/pricing",
+      "product": "Cursor",
+      "plans": [
+        "Plus",
+        "Premium",
+        "Ultra"
+      ],
+      "official": true,
+      "weight": 2.5
+    },
+    {
+      "name": "claude_prices",
+      "type": "pricing",
+      "group": "pricing",
+      "url": "https://claude.com/pricing",
+      "product": "Claude",
+      "plans": [
+        "Pro",
+        "Max",
+        "Ultra"
+      ],
+      "official": true,
+      "weight": 2.5
+    },
+    {
+      "name": "hn_new",
+      "type": "hn_new",
+      "group": "community",
+      "weight": 1,
+      "limit": 45
+    },
+    {
+      "name": "cloudflare_engineering",
+      "type": "rss",
+      "group": "analysis",
+      "weight": 1.2,
+      "url": "https://blog.cloudflare.com/rss/",
+      "limit": 15,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
     }
   ]
 }

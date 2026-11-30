@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from newsbot import pipeline, render, score as scoring  # noqa: E402
-from newsbot.llm import DeepSeek, LLMError  # noqa: E402
+from newsbot.llm import DeepSeek, LLMError, configured_editor  # noqa: E402
 from newsbot.runner import Runner, HELP  # noqa: E402
 from newsbot.store import Store  # noqa: E402
 from newsbot.telegram import Telegram, TelegramError  # noqa: E402
@@ -77,6 +77,8 @@ def build(args, need_telegram=False):
         cfg.setdefault(key, value)
     sources = load_json(sources_path, {"sources": []})["sources"]
     sources = [s for s in sources if s.get("enabled", True) or args.include_disabled]
+    if cfg.get("independent_sources_only"):
+        sources = [s for s in sources if s.get("type") not in ("x_miner","x_html","x_user","telegram_web")]
     store = Store(db_path)
     tg = None
     if need_telegram or os.environ.get("TELEGRAM_BOT_TOKEN"):
@@ -85,7 +87,7 @@ def build(args, need_telegram=False):
             tg = Telegram(token)
         elif need_telegram:
             raise SystemExit("TELEGRAM_BOT_TOKEN is not set (see .env)")
-    llm = DeepSeek(store=store, profile=load_editorial(cfg))
+    llm = configured_editor(store, load_editorial(cfg), cfg)
     return sources, cfg, store, tg, llm
 
 
@@ -120,10 +122,13 @@ def cmd_whoami(args):
     for update in updates:
         message = update.get("message") or {}
         chat = message.get("chat") or {}
-        if chat.get("id"):
+        if chat.get("id") and chat.get("type", "private") == "private":
             seen[chat["id"]] = chat.get("username") or chat.get("first_name") or "?"
     for chat_id, who in seen.items():
         print("chat_id=%s  (%s)" % (chat_id, who))
+    if not seen:
+        print("Пока нет личных сообщений. Отправь боту /start.")
+        return 0
     store.kv_set("chat_id", list(seen)[-1])
     print("\nsaved chat_id=%s to state" % list(seen)[-1])
     return 0
@@ -192,6 +197,12 @@ def _once_built(args, sources, cfg, store, tg, llm):
     if not args.dry_run and not store.kv_get("chat_id"):
         raise SystemExit("chat_id is unknown — send /start to the bot, run whoami")
 
+    runner = Runner(tg, store, sources, cfg, llm)
+    sources, cfg = runner.sources, runner.cfg
+    # A preview can read live feeds. Its temporary database must never acquire
+    # a paid reservation, since that reservation would disappear on exit.
+    if args.dry_run and getattr(llm, "provider", "") == "aitunnel":
+        offline = True
     print("fetching…" if not args.no_fetch else "skipping fetch (--no-fetch)")
     stats = {"fetched": 0, "new": 0, "ok": 0, "failed": 0, "errors": {}}
     if not args.no_fetch:
@@ -247,12 +258,13 @@ def _once_built(args, sources, cfg, store, tg, llm):
         return 0
 
     store.expire_pending(float(cfg.get("queue_ttl_hours", 8)))
+    if runner.is_paused():
+        return 0
     if pipeline.bootstrap(store, tg, store.kv_get("chat_id"), sources, stats, cfg,
                           verbose=True, llm=llm):
         return 0
-    chosen = pipeline.select_due(store, sources, cfg, llm=llm)
-    sent = pipeline.deliver(tg, store, store.kv_get("chat_id"), chosen, cfg, verbose=True,
-                            sources=sources)
+    sent = runner.maybe_deliver()
+    runner.scheduled_digest()
     print("delivered=%d" % sent)
     return 0
 
@@ -265,6 +277,8 @@ def cmd_run(args):
             ("status", "состояние и лимиты"),
             ("sources", "источники"),
             ("last", "последние новости"),
+            ("profile", "интересы"), ("prefer", "добавить пожелание"),
+            ("undo", "отменить последнее пожелание"), ("settings", "частота и размер дайджеста"),
             ("digest", "собрать и прислать сейчас"),
             ("pause", "пауза"),
             ("resume", "возобновить"),
@@ -303,7 +317,7 @@ def cmd_stats(args):
 def cmd_models(args):
     _, _, store, _, llm = build(args)
     if not llm.enabled:
-        print("DEEPSEEK_API_KEY is not set — add it to .env")
+        print("Set the selected editor API key in .env")
         return 2
     try:
         for model_id in llm.models():
@@ -329,12 +343,14 @@ def cmd_judge(args):
     """Ask the editor about one headline, exactly as the pipeline would."""
     import re
 
-    _, _, _, _, llm = build(args)
+    _, cfg, _, _, llm = build(args)
     if not llm.enabled:
-        print("DEEPSEEK_API_KEY is not set — add it to .env")
+        print("Set the selected editor API key in .env")
         return 2
     item = {"uid": "cli:%s" % args.title, "title": args.title, "summary": args.summary or "",
             "source": args.source, "url": args.url or "", "published": None, "extra": {}}
+    if pipeline.restricted(dict(item, source_group=args.group), cfg):
+        raise SystemExit("Источник исключён из редакторской обработки")
     verdict = llm.judge(item, group=args.group, use_cache=False)
     print(json.dumps(verdict, ensure_ascii=False, indent=2))
     print("\n" + re.sub(r"</?[bi]>", "", render.item_card(item, verdict=verdict)))
@@ -346,6 +362,9 @@ def cmd_xdiag(args):
     import re
 
     _, _, _, _, _ = build(args)
+    if load_json(paths(args)[1], {}).get("independent_sources_only"):
+        print("Direct X collection disabled. Configure author RSS or Bluesky in sources.json.")
+        return 0
     from newsbot import x_sources
     from newsbot.http import fetch
 

@@ -26,6 +26,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlencode
 
 from .http import fetch, fetch_json
 
@@ -212,10 +213,12 @@ def rss(url, limit=None, etag=None, last_modified=None):
 # Hacker News (Algolia API, free, no key)
 # --------------------------------------------------------------------------- #
 
-def _hn(tags, limit, by_date=False):
+def _hn(tags, limit, by_date=False, query=None):
     endpoint = "search_by_date" if by_date else "search"
     url = ("https://hn.algolia.com/api/v1/%s?tags=%s&hitsPerPage=%d"
            % (endpoint, tags, limit))
+    if query:
+        url += "&" + urlencode({"query": query})
     data, error = fetch_json(url)
     if error:
         return [], error
@@ -505,6 +508,7 @@ ADAPTERS = {
     "rss": lambda source: rss(source["url"], source.get("limit")),
     "hn_front_page": lambda source: hn_front_page(source.get("limit", 25)),
     "hn_new": lambda source: _hn("story", source.get("limit", 40), by_date=True),
+    "hn_topic": lambda source: _hn("story", source.get("limit", 25), by_date=True, query=source["query"]),
     "hn_show": lambda source: hn_show(source.get("limit", 20)),
     "hf_daily_papers": lambda source: hf_daily_papers(source.get("limit", 20)),
     "hf_trending_models": lambda source: hf_trending_models(source.get("limit", 15)),

@@ -51,6 +51,51 @@ TOPIC_TERMS = {
     "релиз": 0.6, "обучени": 0.3, "инференс": 0.4,
 }
 
+# Topic vocabulary alone admits surveys, price commentary and routine papers.
+# Require a concrete event as well. The editor decides its significance.
+EVENT_TERMS = {
+    "cryptography": (
+        r"cryptograph|cryptanaly|encryption|криптограф|криптоанал|шифрован",
+        r"incident review|review group|cryptanalytic advance|breakthrough|standardiz|standardis|"
+        r"breaks?|broken|broke|взлом|стандарт|создал|прорыв"),
+    "mathematics": (
+        r"mathematic|conjecture|hypothesis|theorem|proof assistant|математ|гипотез|теорем",
+        r"decades.old|centur(?:y|ies)|long.standing|first (?:proof|formal)|disprov|"
+        r"(?:prove[ds]?|solv\w*) .{0,35}(?:conjecture|open problem)|"
+        r"proof of (?:the |an? )?(?:extended )?riemann hypothesis|formaliz(?:ed|ation) in lean|"
+        r"доказал|доказательство гипотезы|опроверг|решил.{0,25}задач|впервые"),
+    "security": (
+        r"supply.chain|breach|hackers? broke into|compromis|ransomware|security incident|signing key|"
+        r"взлом|утечк|компрометац|кибератак|хакер",
+        r"million|customer data|customer records|confirm|disclos|revoke|stolen|incident report|"
+        r"cloud.{0,32}platform|(?:зарази|похити)ли.{0,15}\d+|миллион|пользовател|подтверд|отозва|пострадал"),
+}
+_EVENT_PATTERNS = {name: (re.compile(subject, re.I), re.compile(event, re.I))
+                   for name, (subject, event) in EVENT_TERMS.items()}
+_SPECULATION = re.compile(r"rumou?r|unconfirmed|speculation|speculate[ds]?|no public evidence|reportedly|"
+                          r"слух|предполож|нет подтвержд|не подтвержд", re.I)
+_CIPHER_CLAIM = re.compile(r"(?:breaks?|broken|broke|crack(?:ed|s)?|взлом\w*)"
+                           r".{0,35}(?:encryption|RSA\b|AES\b|шифрован)|"
+                           r"(?:encryption|RSA\b|AES\b|шифрован).{0,30}(?:\bbroken\b|cracked|взломан)", re.I)
+
+
+_PARODY = re.compile(r"\b(?:parody|satire|april fools?)\b|пароди|первоапрель|review group review group", re.I)
+_GUIDE = re.compile(r"^(?:how to |a guide to |a survey of |tutorial[: ]|как (?:защитить|взломать)|инструкция)", re.I)
+
+
+def event_topic(item):
+    if _GUIDE.search(item.get("title") or "") or _PARODY.search(item.get("title") or ""):
+        return None
+    text = (item.get("title") or "") + " " + (item.get("summary") or "")[:800]
+    return next((name for name, (subject, event) in _EVENT_PATTERNS.items()
+                 if subject.search(text) and event.search(text)), None)
+
+
+def uncertain_event(item):
+    text = (item.get("title") or "") + " " + (item.get("summary") or "")
+    return bool(_SPECULATION.search(text) or _CIPHER_CLAIM.search(text))
+
+
 # --- what to suppress -------------------------------------------------------- #
 NOISE_PATTERNS = (
     (re.compile(r"\berid\b|реклама|рекламн|advertis|sponsored|партн[её]рский материал", re.I), 4.0),
@@ -141,6 +186,12 @@ def score_item(item, source_cfg, weights, learning=True, cfg=None):
         score += contribution
         keywords.append(term)
         reasons.append("term '%s' +%.2f" % (term, contribution))
+
+    topic = event_topic(item)
+    if topic:
+        score += 2.5
+        keywords.append(topic)
+        reasons.append("event %s +2.50" % topic)
 
     # engagement from community sources
     extra = item.get("extra") or {}

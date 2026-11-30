@@ -7,6 +7,8 @@ import json
 import re
 from urllib.parse import urlsplit
 
+from .score import event_topic, uncertain_event
+
 VERDICT_LABEL = {"good": "✅ Полезно", "bad": "❌ Не то", "known":"Уже знал", "offtopic":"Не моя тема", "vague":"Мало фактов", "ad":"Реклама", "repeat":"Повтор"}
 
 
@@ -48,6 +50,8 @@ def fallback_copy(item):
     if any("а" <= c.lower() <= "я" for c in title):
         return title, item.get("summary") or ""
     source = item.get("source") or "источник"
+    if event_topic(item) and publisher_excerpt(item):
+        return title, publisher_excerpt(item)
     if source.endswith("_status"):
         return "Обновление статуса сервиса", "Оператор сообщил об изменении: «%s»." % title
     if source.endswith(("_releases", "_cli", "_changelog")) or source in ("gh_claude_code","codex_product","t3_code"):
@@ -93,6 +97,17 @@ def short_description(text):
     return result
 
 
+def publisher_excerpt(item):
+    """Only complete, non-repeated reporting can stand in for an edited summary."""
+    raw = (item.get("summary") or "").split("The post ")[0].strip()
+    excerpt = short_description(raw)
+    if excerpt == "Подробности можно прочитать в источнике.":
+        return ""
+    if excerpt.rstrip(" .") == (item.get("title") or "").rstrip(" ."):
+        return ""
+    return excerpt
+
+
 def item_card(item, verdict=None, breaking=False):
     verdict = verdict or {}
     fallback_title, fallback_body = fallback_copy(item)
@@ -105,6 +120,8 @@ def item_card(item, verdict=None, breaking=False):
         lines.append(esc(body))
     if (item.get("extra") or {}).get("summary_truncated"):
         lines.append("<i>В источнике доступно сокращённое описание.</i>")
+    if uncertain_event(item):
+        lines.append("<i>Обсуждаемая версия требует независимого подтверждения.</i>")
     link = source_link(item.get("url"))
     if link:
         lines.append(link)

@@ -117,6 +117,7 @@ def configured_editor(store, profile, cfg):
                       model=os.getenv("AITUNNEL_MODEL") or "deepseek-v4.1-flash", max_tokens=650)
     editor.provider = provider
     editor.daily_calls = int(cfg.get("editor_daily_calls", 60))
+    editor.pacing_burst = max(1, int(cfg.get("editor_pacing_burst", 5)))
     editor.monthly_tokens = int(cfg.get("editor_monthly_tokens", 4000000))
     editor._resolved = editor.model
     return editor
@@ -198,13 +199,16 @@ class DeepSeek:
         # A UTF-8 byte per token bounds ordinary tokenization from above.
         # Keep the reservation for timeouts and crashes: billing is then unknown.
         reserve = len(json.dumps(messages, ensure_ascii=False).encode()) + self.max_tokens + 128
-        day = _now().date().isoformat()
+        now = _now()
+        day = now.date().isoformat()
+        elapsed_minutes = now.hour * 60 + now.minute
+        available = min(self.daily_calls, self.pacing_burst + self.daily_calls * elapsed_minutes // 1440)
         with self.store.db:
             cursor = self.store.db.execute("""
                 INSERT INTO editor_requests(day,tokens)
                 SELECT ?,? WHERE (SELECT count(*) FROM editor_requests WHERE day=?) < ?
                 AND (SELECT coalesce(sum(tokens),0) FROM editor_requests WHERE day>=?) + ? <= ?
-            """, (day, reserve, day, self.daily_calls, day[:7] + "-01", reserve, self.monthly_tokens))
+            """, (day, reserve, day, available, day[:7] + "-01", reserve, self.monthly_tokens))
         if not cursor.rowcount:
             raise LLMError("editor budget exhausted")
         return cursor.lastrowid

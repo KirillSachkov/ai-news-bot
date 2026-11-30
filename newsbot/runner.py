@@ -28,20 +28,10 @@ from . import pipeline, render, preferences
 from .store import Store, utc_now
 
 HELP = (
-    "<b>Команды</b>\n"
-    "/status — состояние, лимиты, молчащие источники\n"
-    "/sources — список источников и их здоровье\n"
-    "/last — последние отправленные\n"
-    "/digest — собрать и прислать прямо сейчас\n"
-    "/pause — пауза до /resume\n"
-    "/resume — снять паузу\n"
-    "/mute 2 — тишина 2 часа\n"
-    "/profile — интересы; /prefer текст — добавить; /undo — отменить последнее изменение\n"
-    "/settings — настройки числа карточек и времени дайджеста\n"
-    "/follow или /unfollow handle — автор Bluesky\n"
-    "/sourceon или /sourceoff имя — источник; /coverage — статистика за неделю\n"
-    "/control URL [дата] [канал] — добавить контрольное событие\n"
-    "/help — эта справка"
+    "Новости приходят автоматически. Под каждой можно выбрать «Полезно», «Мимо» или «Уже знал»."
+    "\n\nЧтобы изменить интересы, напиши пожелание обычным сообщением."
+    "\n\n/digest — получить подборку сейчас\n/profile — мои интересы"
+    "\n/settings — время и частота\n/pause и /resume — приостановить и возобновить доставку"
 )
 
 
@@ -195,27 +185,37 @@ class Runner:
     def send_digest(self, day=None):
         if not self.chat_id or self.is_paused():
             return 0
-        chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True)
-        if not chosen:
-            return 0
-        text, keyboard, rows = render.digest(self.store, chosen)
-        if not self.store.reserve_digest(rows, day):
-            return 0
+        if not self.store.kv_get("digest_queue"):
+            chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True)
+            if not self.store.reserve_digest([row for _, _, row in chosen], day):
+                return 0
         from .telegram import RejectedMessage
-        try:
-            self.tg.send_message(self.chat_id, text, keyboard=keyboard)
-        except RejectedMessage:
-            self.store.finish_digest(False)
-            raise
-        self.store.finish_digest(True)
-        return len(rows)
+        sent = 0
+        while True:
+            claim = self.store.claim_digest_card()
+            if claim is None:
+                return sent
+            row, silent = claim
+            if pipeline.too_old_to_send(row, self.cfg):
+                self.store.finish_digest(False, stale=True)
+                continue
+            try:
+                self.tg.send_message(self.chat_id, render.item_card(
+                    row, verdict=pipeline.get_verdict(self.store, row["nid"])),
+                    keyboard=render.feedback_keyboard(row["nid"]), silent=silent)
+            except RejectedMessage:
+                self.store.finish_digest(False)
+                raise
+            self.store.finish_digest(True)
+            sent += 1
 
     def scheduled_digest(self):
         if not self.cfg.get("digest_mode") or self.is_paused() or not self.store.kv_get("bootstrap_done"):
             return
         now = datetime.now(timezone(timedelta(hours=3)))
         day = now.date().isoformat()
-        if now.hour >= self.cfg.get("digest_hour_msk", 19) and self.store.kv_get("last_digest_day") != day:
+        if self.store.kv_get("digest_queue") or (now.hour >= self.cfg.get("digest_hour_msk", 19)
+                and self.store.kv_get("last_digest_day") != day):
             self.send_digest(day)
 
     def maybe_deliver(self, force=False):
@@ -360,7 +360,7 @@ class Runner:
                     verdict = pipeline.get_verdict(self.store, row["nid"])
                     self.tg.send_message(
                         chat_id, render.item_card(row, verdict=verdict),
-                        keyboard=render.feedback_keyboard(row["nid"], row.get("url")))
+                        keyboard=None if row.get("feedback") else render.feedback_keyboard(row["nid"]))
         elif command == "/digest":
             if self._digest_busy:
                 self.tg.send_message(chat_id, "Сбор уже запрошен. Сообщу результат.")
@@ -440,11 +440,6 @@ class Runner:
         blob = "%s %s" % (row.get("title") or "", row.get("summary") or "")
         keywords = list(scoring._keyword_hits(blob.lower()).keys())
         self.store.set_feedback(nid, verdict, keywords)
-        if verdict == "bad" and message_id:
-            self.tg.send_message(chat_id, "Почему мимо? Можно пропустить.", keyboard={"inline_keyboard":[
-                [{"text":label,"callback_data":"why|%s|%s" % (code,nid)} for code,label in
-                 (("t","Тема"),("v","Мало фактов"),("a","Реклама"),("r","Повтор"))]]})
-
         # learn: nudge this source and the terms the model/heuristic reacted to
         delta = 0.25 if verdict == "good" else -0.35
         if self.cfg.get("learning", True) and verdict == "known":
@@ -460,17 +455,10 @@ class Runner:
         self.tg.answer_callback(
             callback_id, {"good":"Спасибо, учёл", "known":"Учёл задержку источника"}.get(verdict,"Учёл оценку"))
 
-        if chat_id and message_id and not (message.get("text") or "").startswith("Дайджест"):
-            original = (message.get("text") or "")
-            label = render.VERDICT_LABEL.get(verdict, verdict)
-            # The vote buttons go away, the source link stays: the card is
-            # read again after rating, to quote or repost the original.
-            keyboard = render.feedback_keyboard(nid, row.get("url"),
-                                                verdict=verdict)
+        if message_id:
             try:
-                self.tg.edit_text(chat_id, message_id,
-                                  render.rated_text(original, label),
-                                  keyboard=keyboard or {"inline_keyboard": []})
+                self.tg.edit_keyboard(chat_id, message_id,
+                                      render.remaining_keyboard(message.get("reply_markup"), nid))
             except Exception:
                 pass
         self.log("feedback nid=%s verdict=%s source=%s" % (nid, verdict, row["source"]))

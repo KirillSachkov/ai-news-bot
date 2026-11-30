@@ -4,28 +4,8 @@ from __future__ import annotations
 
 import html
 import json
-from datetime import datetime, timezone
-
-# Editorial rubrics (see editorial.md): icon and the label shown on the card.
-RUBRIC = {
-    "release": ("\U0001F9E0", "Релиз"),              # brain
-    "tool": ("\U0001F6E0", "Полезное"),              # hammer and wrench
-    "breakthrough": ("\U0001F52C", "Прорыв"),        # microscope
-    "viral": ("\U0001F92F", "Вирусное"),             # exploding head
-    "industry": ("\U0001F4B0", "Индустрия"),         # money bag
-    "safety": ("\U0001F6A8", "ИИ и безопасность"),   # rotating light
-    "outage": ("⚡", "Сбои и блокировки"),       # high voltage
-    "hardware": ("\U0001F916", "Железо и роботы"),   # robot
-    "career": ("\U0001F4BC", "Карьера"),             # briefcase
-    "other": ("\U0001F4CC", "Другое"),               # pushpin
-}
-
-# Verdicts written before the editorial profile carried a coarser category.
-LEGACY_CATEGORY = {"model": "release", "research": "breakthrough", "product": "release",
-                   "business": "industry", "policy": "other", "tool": "tool"}
-
-CHANNEL_LABEL = {"codecamp": "в духе @codecamp", "data_secrets": "в духе @data_secrets",
-                 "both": "для обоих каналов"}
+import re
+from urllib.parse import urlsplit
 
 VERDICT_LABEL = {"good": "✅ Полезно", "bad": "❌ Не то", "known":"Уже знал", "offtopic":"Не моя тема", "vague":"Мало фактов", "ad":"Реклама", "repeat":"Повтор"}
 
@@ -60,39 +40,6 @@ def message_parts(text, limit=3900):
     return parts
 
 
-def human_age(published):
-    if not published:
-        return ""
-    try:
-        stamp = datetime.fromisoformat(published.replace("Z", "+00:00"))
-    except ValueError:
-        return ""
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=timezone.utc)
-    minutes = (datetime.now(timezone.utc) - stamp).total_seconds() / 60.0
-    if minutes < 0:
-        return ""
-    if minutes < 60:
-        return "%dм назад" % minutes
-    if minutes < 60 * 24:
-        return "%dч назад" % (minutes / 60)
-    return "%dд назад" % (minutes / 1440)
-
-
-def rubric_of(verdict):
-    verdict = verdict or {}
-    rubric = verdict.get("rubric") or LEGACY_CATEGORY.get(verdict.get("category")) or "other"
-    return rubric if rubric in RUBRIC else "other"
-
-
-def _score_text(value):
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return ""
-    return ("%d" % number) if number == int(number) else ("%.1f" % number)
-
-
 def fallback_copy(item):
     """Short, attributable Russian framing for an untranslated original."""
     title = item.get("title") or "Новый материал"
@@ -108,133 +55,81 @@ def fallback_copy(item):
     return "Новый материал", "Заголовок первоисточника: " + title
 
 
-def item_card(item, verdict=None, breaking=False, reason=None, story=None):
-    """Render one news card as Telegram HTML text.
-
-    The card answers the operator's question before he opens the link: is it on
-    format (fit, rubric, which channel it resembles, why), is it already being
-    talked about (other outlets, reference channels), and what the post could
-    look like (the editor's draft).
-    """
-    verdict = verdict or {}
-    story = story or {}
-    icon, label = RUBRIC[rubric_of(verdict)]
-    prefix = "\U0001F525 " if breaking else ""
-    fallback_title, fallback_body = fallback_copy(item)
-    title = esc_clip(verdict.get("title_ru") or fallback_title or "Без заголовка", 300)
-
-    body = verdict.get("summary_ru") or fallback_body or ""
-    body = esc_clip(body.strip(), 1800)
-
-    lines = ["%s%s <b>%s</b>" % (prefix, icon, title)]
-    if body:
-        lines.append("")
-        lines.append(body)
-
-    lines.append("")
-    note = []
-    score = _score_text(verdict.get("score"))
-    if score:
-        note.append("\U0001F3AF %s/10" % score)
-    note.append(label)
-    channel = CHANNEL_LABEL.get(verdict.get("channel"))
-    if channel:
-        note.append(channel)
-    lines.append(" · ".join(note))
-    why = verdict.get("reason") or reason
-    if why:
-        lines.append("<i>почему: %s</i>" % esc_clip(why, 450))
-
-    signals = []
-    if story.get("reference"):
-        signals.append("\U0001F4E3 уже написали: %s"
-                       % ", ".join("@%s" % esc(name) for name in story["reference"]))
-    if story.get("sources", 0) > 1:
-        signals.append("\U0001F501 источников: %d" % story["sources"])
-    if signals:
-        lines.append(" · ".join(signals))
-
-    meta = [esc_clip(item.get("source") or "", 120)]
-    age = human_age(item.get("published"))
-    if age:
-        meta.append(age)
-    extra = item.get("extra") or {}
-    if extra.get("summary_truncated"):
-        meta.append("описание сокращено")
-    if extra.get("freshness_basis") == "discovery":
-        meta.append("найдено: %s" % human_age(extra.get("freshness_at")))
-    if extra.get("growth_delta") and extra.get("growth_hours"):
-        meta.append("рост: +%s за %s ч" % (extra["growth_delta"], extra["growth_hours"]))
-    if extra.get("points"):
-        meta.append("⬆ %s" % extra["points"])
-    lines.append("")
-    lines.append("<i>%s</i>" % " · ".join(m for m in meta if m))
-
-    # Google News hands out opaque redirect blobs that cannot be resolved with a
-    # plain request any more. Printing one is 300 characters of noise, so the
-    # link lives on the button instead, where its text is never shown.
-    url = item.get("url") or ""
-    if url and "news.google.com" not in url:
-        if len(esc(url)) <= 700:
-            lines.append(esc(url))
-
-    text = "\n".join(lines)
-    return text
+def source_link(url):
+    try:
+        parsed = urlsplit(url or "")
+        host = parsed.hostname or ""
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("https", "http") or not host:
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    labels = {"github.com": "GitHub", "news.google.com": "Google News",
+              "huggingface.co": "Hugging Face", "news.ycombinator.com": "Hacker News",
+              "bsky.app": "Bluesky", "t.me": "Telegram"}
+    label = labels.get(host, host)
+    parts = parsed.path.strip("/").split("/")
+    if host == "github.com" and len(parts) >= 2 and all(
+            re.fullmatch(r"[\w.-]{1,80}", part) for part in parts[:2]):
+        label += " · " + "/".join(parts[:2])
+    return '<a href="%s">%s</a>' % (html.escape(url, quote=True), esc(label))
 
 
-def feedback_keyboard(nid, url=None, verdict=None):
-    link_row = []
-    # Telegram rejects the whole message when a url button carries anything but
-    # a real http(s) link, so a broken url costs the card, not just the button.
-    if url and str(url).startswith(("http://", "https://")):
-        link_row.append({"text": "\U0001F517 Источник", "url": url})
-    # After a rating the vote buttons have done their job, but the source link
-    # is exactly what the card is kept for — it stays on the message.
-    if verdict:
-        return {"inline_keyboard": [link_row]} if link_row else None
-    row1 = [
-        {"text": "\U0001F44D Полезно", "callback_data": "fb|g|%s" % nid},
-        {"text": "\U0001F44E Не то", "callback_data": "fb|b|%s" % nid},
-    ]
-    row1.append({"text":"Уже знал", "callback_data":"fb|k|%s" % nid})
-    rows = [row1]
-    if link_row:
-        rows.append(link_row)
-    return {"inline_keyboard": rows}
-
-
-def digest(store, chosen):
-    from . import pipeline
-    lines = ["<b>Дайджест</b>"]
-    buttons = []
-    rows = []
-    for number, (_, _, row) in enumerate(chosen, 1):
-        verdict = pipeline.get_verdict(store, row["nid"]) or {}
-        fallback_title, fallback_body = fallback_copy(row)
-        title = esc_clip(verdict.get("title_ru") or fallback_title, 120)
-        summary = esc_clip(verdict.get("summary_ru") or fallback_body or "", 220)
-        url = row.get("url") or ""
-        if not url.startswith(("http://","https://")):
-            continue
-        carriers = store.story_stats(row.get("story_id"))
-        context = (" · обсуждают в %s источниках" % carriers["sources"]
-                   if carriers["sources"] >= 2 else "")
-        part = '%d. <b>%s</b>\n%s\n<a href="%s">%s</a>%s' % (
-            number, title, summary, html.escape(url, quote=True), esc_clip(row["source"], 40), context)
-        if len("\n\n".join(lines + [part])) > 3950:
+def short_description(text):
+    """Prefer at most two complete sentences; preserve decimals, versions and domains."""
+    text = " ".join(str(text or "").split())
+    sentences = re.split(r'(?<=[.!?])\s+(?=[А-ЯЁA-Z0-9«"])', text)
+    selected = []
+    for sentence in sentences[:2]:
+        if selected and (len(" ".join(selected + [sentence])) > 420 or
+                         not sentence.endswith((".", "!", "?", "»", "”", '"'))):
             break
-        lines.append(part)
-        buttons.append([{"text":"%s %s" % (number, label), "callback_data":"fb|%s|%s" % (code,row["nid"])}
-                        for code,label in (("g","👍"),("b","👎"),("k","Уже знал"))])
-        rows.append(row)
-    return "\n\n".join(lines), {"inline_keyboard":buttons}, rows
+        selected.append(sentence)
+    result = " ".join(selected)
+    # A malformed source can supply a very long single line with no sentences.
+    if len(result) > 1600:
+        return "Подробности опубликованы в источнике."
+    return result
 
 
-def rated_text(original_text, verdict_label):
-    # Telegram hands the old message back as plain text: the card's tags are
-    # already gone, so a bare "<" or "&" in a headline would break HTML parsing
-    # and the edit — and with it the source button — would fail silently.
-    return "%s\n\n<b>%s</b>" % (esc(original_text), esc(verdict_label))
+def item_card(item, verdict=None, breaking=False, reason=None, story=None):
+    verdict = verdict or {}
+    fallback_title, fallback_body = fallback_copy(item)
+    title = " ".join((verdict.get("title_ru") or fallback_title).split())
+    if len(title) > 200:
+        title = title[:197].rsplit(" ", 1)[0].rstrip(" ,;:.") + "…"
+    body = short_description(verdict.get("summary_ru") or fallback_body)
+    lines = [("<b>Срочно · " if breaking else "<b>") + esc(title) + "</b>"]
+    if body:
+        lines.append(esc(body))
+    if (item.get("extra") or {}).get("summary_truncated"):
+        lines.append("<i>В источнике доступно сокращённое описание.</i>")
+    link = source_link(item.get("url"))
+    if link:
+        lines.append(link)
+    return "\n\n".join(lines)
+
+
+def feedback_keyboard(nid):
+    return {"inline_keyboard": [[
+        {"text": label, "callback_data": "fb|%s|%s" % (code, nid)}
+        for code, label in (("g", "👍 Полезно"), ("b", "👎 Мимо"), ("k", "Уже знал"))
+    ]]}
+
+
+def remaining_keyboard(markup, nid):
+    """Keep links and other stories' vote buttons on previously delivered messages."""
+    prefix = "fb|"
+    suffix = "|%s" % nid
+    rows = []
+    for row in (markup or {}).get("inline_keyboard", []):
+        kept = [button for button in row if not (
+            button.get("callback_data", "").startswith(prefix)
+            and button["callback_data"].endswith(suffix))]
+        if kept:
+            rows.append(kept)
+    return {"inline_keyboard": rows}
 
 
 def coverage(store):

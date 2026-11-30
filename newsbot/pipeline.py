@@ -978,7 +978,7 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
                 print("  [!] google link not resolved nid=%s" % row["nid"])
         story = story_view(store, row.get("story_id"), references)
         text = render.item_card(row, verdict=verdict, breaking=breaking, story=story)
-        keyboard = render.feedback_keyboard(row["nid"], row.get("url"))
+        keyboard = render.feedback_keyboard(row["nid"])
         try:
             tg.send_message(chat_id, text, keyboard=keyboard)
         except Exception as exc:

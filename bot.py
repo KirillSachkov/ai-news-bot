@@ -274,16 +274,10 @@ def cmd_run(args):
     runner = Runner(tg, store, sources, cfg, llm=llm, verbose=not args.quiet)
     try:
         runner.tg.set_commands([
-            ("status", "состояние и лимиты"),
-            ("sources", "источники"),
-            ("last", "последние новости"),
-            ("profile", "интересы"), ("prefer", "добавить пожелание"),
-            ("undo", "отменить последнее пожелание"), ("settings", "частота и размер дайджеста"),
-            ("digest", "собрать и прислать сейчас"),
-            ("pause", "пауза"),
-            ("resume", "возобновить"),
-            ("mute", "тишина N часов"),
-            ("help", "справка"),
+            ("digest", "Получить подборку"),
+            ("profile", "Мои интересы"),
+            ("settings", "Время и частота"),
+            ("help", "Как работает бот"),
         ])
     except TelegramError:
         pass
@@ -446,7 +440,7 @@ def cmd_test_send(args):
         text = ("<b>Тест доставки</b>\nЕсли ты это видишь — доставка работает.\n\n"
                 "Кнопки ниже настоящие: они оценивают последнюю неоценённую новость\n"
                 "<i>%s</i>" % render.esc((row["title"] or "")[:90]))
-        keyboard = render.feedback_keyboard(row["nid"], row["url"])
+        keyboard = render.feedback_keyboard(row["nid"])
     else:
         text = ("<b>Тест доставки</b>\nЕсли ты это видишь — доставка работает.\n\n"
                 "Неоценённых новостей сейчас нет, поэтому кнопки не прикреплены.")

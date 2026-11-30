@@ -442,7 +442,8 @@ class Store:
             return False
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if self.kv_get("digest_inflight") or (day and self.kv_get("last_digest_day") == day):
+            if self.kv_get("digest_inflight") or self.kv_get("digest_queue") or (
+                    day and self.kv_get("last_digest_day") == day):
                 return False
             ids = ",".join("?" for _ in nids)
             count = self.db.execute("SELECT count(*) FROM items WHERE status='pending' AND nid IN (" + ids + ")",
@@ -450,27 +451,54 @@ class Store:
             if count != len(nids):
                 return False
             self.db.execute("UPDATE items SET status='digest_sending' WHERE nid IN (" + ids + ")", nids)
-            self.db.execute("INSERT OR REPLACE INTO kv VALUES ('digest_inflight',?)",
-                            (json.dumps({"ids":nids,"day":day}),))
+            self.db.execute("INSERT OR REPLACE INTO kv VALUES ('digest_queue',?)",
+                            (json.dumps({"ids": nids, "day": day, "silent": False}),))
         return True
 
-    def finish_digest(self, delivered):
+    def claim_digest_card(self):
+        """Claim exactly one Telegram send. An ambiguous send stays inflight."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            raw = self.kv_get("digest_queue")
+            if not raw or self.kv_get("digest_inflight"):
+                return None
+            batch = json.loads(raw)
+            nid = batch["ids"][0]
+            self.db.execute("INSERT INTO kv VALUES ('digest_inflight',?)",
+                            (json.dumps({"ids": [nid], "day": batch["day"]}),))
+            return self.item(nid), batch["silent"]
+
+    def finish_digest(self, delivered, stale=False):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             raw = self.kv_get("digest_inflight")
             if not raw:
                 return
             attempt = json.loads(raw)
+            # Pre-card installations stored a whole message in digest_inflight
+            # without a queue. Keep its all-or-nothing confirmation semantics.
+            raw_queue = self.kv_get("digest_queue")
+            batch = json.loads(raw_queue) if raw_queue else None
             stamp = utc_now()
             for nid in attempt["ids"]:
                 if not delivered:
-                    self.db.execute("UPDATE items SET status='pending' WHERE nid=?", (nid,))
+                    if stale or not batch:
+                        self.db.execute("UPDATE items SET status=? WHERE nid=?",
+                                        ("stale" if stale else "pending", nid))
                     continue
                 self.db.execute("UPDATE items SET status='sent',sent_at=? WHERE nid=?", (stamp,nid))
                 self.db.execute("INSERT INTO sends(ts,nid,kind) VALUES (?,?,'digest')",(stamp,nid))
                 self.db.execute("UPDATE stories SET sent_nid=?,sent_at=? WHERE story_id="
                                 "(SELECT story_id FROM items WHERE nid=?) AND sent_nid IS NULL",(nid,stamp,nid))
-            if delivered and attempt["day"]:
+            if batch and (delivered or stale):
+                batch["ids"].pop(0)
+                batch["silent"] = batch["silent"] or delivered
+                if batch["ids"]:
+                    self.db.execute("UPDATE kv SET v=? WHERE k='digest_queue'", (json.dumps(batch),))
+                else:
+                    self.db.execute("DELETE FROM kv WHERE k='digest_queue'")
+            if attempt["day"] and ((delivered and not batch) or
+                                   (batch and not batch["ids"] and batch["silent"])):
                 self.db.execute("INSERT OR REPLACE INTO kv VALUES ('last_digest_day',?)", (attempt["day"],))
             self.db.execute("DELETE FROM kv WHERE k='digest_inflight'")
 

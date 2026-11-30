@@ -210,6 +210,7 @@ def score_item(item, source_cfg, weights, learning=True, cfg=None):
             delta = src_values[item["source"]][0]
             score += delta
             reasons.append("learned source %+.2f" % delta)
+        score += weights.get("late", {}).get(item.get("source"), (0, 0))[0]
         kw_values = weights.get("kw", {})
         for term in keywords:
             if term in kw_values:

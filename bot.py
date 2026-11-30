@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from newsbot import pipeline, render, score as scoring  # noqa: E402
-from newsbot.llm import DeepSeek, LLMError  # noqa: E402
+from newsbot.llm import DeepSeek, LLMError, configured_editor  # noqa: E402
 from newsbot.runner import Runner, HELP  # noqa: E402
 from newsbot.store import Store  # noqa: E402
 from newsbot.telegram import Telegram, TelegramError  # noqa: E402
@@ -77,6 +77,8 @@ def build(args, need_telegram=False):
         cfg.setdefault(key, value)
     sources = load_json(sources_path, {"sources": []})["sources"]
     sources = [s for s in sources if s.get("enabled", True) or args.include_disabled]
+    if cfg.get("independent_sources_only"):
+        sources = [s for s in sources if s.get("type") not in ("x_miner","x_html","x_user","telegram_web")]
     store = Store(db_path)
     tg = None
     if need_telegram or os.environ.get("TELEGRAM_BOT_TOKEN"):
@@ -85,7 +87,7 @@ def build(args, need_telegram=False):
             tg = Telegram(token)
         elif need_telegram:
             raise SystemExit("TELEGRAM_BOT_TOKEN is not set (see .env)")
-    llm = DeepSeek(store=store, profile=load_editorial(cfg))
+    llm = configured_editor(store, load_editorial(cfg), cfg)
     return sources, cfg, store, tg, llm
 
 
@@ -265,6 +267,8 @@ def cmd_run(args):
             ("status", "состояние и лимиты"),
             ("sources", "источники"),
             ("last", "последние новости"),
+            ("profile", "интересы"), ("prefer", "добавить пожелание"),
+            ("undo", "отменить последнее пожелание"), ("settings", "частота и размер дайджеста"),
             ("digest", "собрать и прислать сейчас"),
             ("pause", "пауза"),
             ("resume", "возобновить"),
@@ -303,7 +307,7 @@ def cmd_stats(args):
 def cmd_models(args):
     _, _, store, _, llm = build(args)
     if not llm.enabled:
-        print("DEEPSEEK_API_KEY is not set — add it to .env")
+        print("Set the selected editor API key in .env")
         return 2
     try:
         for model_id in llm.models():
@@ -331,7 +335,7 @@ def cmd_judge(args):
 
     _, _, _, _, llm = build(args)
     if not llm.enabled:
-        print("DEEPSEEK_API_KEY is not set — add it to .env")
+        print("Set the selected editor API key in .env")
         return 2
     item = {"uid": "cli:%s" % args.title, "title": args.title, "summary": args.summary or "",
             "source": args.source, "url": args.url or "", "published": None, "extra": {}}
@@ -346,6 +350,9 @@ def cmd_xdiag(args):
     import re
 
     _, _, _, _, _ = build(args)
+    if load_json(paths(args)[1], {}).get("independent_sources_only"):
+        print("Direct X collection disabled. Configure author RSS or Bluesky in sources.json.")
+        return 0
     from newsbot import x_sources
     from newsbot.http import fetch
 

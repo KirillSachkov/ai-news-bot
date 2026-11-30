@@ -111,6 +111,13 @@ CREATE TABLE IF NOT EXISTS story_items (
 );
 CREATE INDEX IF NOT EXISTS idx_story_items_nid ON story_items(nid);
 
+CREATE TABLE IF NOT EXISTS control_events (
+    url TEXT PRIMARY KEY, day TEXT NOT NULL, reference TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sightings (
+    nid INTEGER NOT NULL, source TEXT NOT NULL, ts TEXT NOT NULL,
+    PRIMARY KEY(nid,source)
+);
 CREATE TABLE IF NOT EXISTS observations (
     uid TEXT NOT NULL, ts TEXT NOT NULL, points INTEGER NOT NULL,
     PRIMARY KEY (uid, ts)
@@ -137,7 +144,7 @@ MIGRATIONS = (
 )
 
 _TRACKING_PARAMS = re.compile(
-    r"^(utm_|fbclid|gclid|yclid|mc_cid|mc_eid|igshid|ref|ref_src|source|"
+    r"^(utm_[a-z0-9_]+|fbclid|gclid|yclid|mc_cid|mc_eid|igshid|ref|ref_src|source|"
     r"cmpid|ocid|spm|si|s|t|at_medium|at_campaign)$",
     re.I,
 )
@@ -747,8 +754,10 @@ class Store:
         if not story_id:
             return {"sources": 0, "groups": 0, "sent_nid": None, "first_seen": None}
         row = self.db.execute(
-            "SELECT COUNT(DISTINCT source) s, COUNT(DISTINCT grp) g "
-            "FROM story_items WHERE story_id=?", (story_id,)).fetchone()
+            """SELECT count(DISTINCT source) s,count(DISTINCT grp) g FROM (
+                SELECT source,grp FROM story_items WHERE story_id=?
+                UNION ALL SELECT h.source,NULL FROM sightings h JOIN items i ON h.nid=i.nid WHERE i.story_id=?
+            )""", (story_id,story_id)).fetchone()
         head = self.db.execute(
             "SELECT sent_nid, first_seen FROM stories WHERE story_id=?",
             (story_id,)).fetchone()
@@ -758,6 +767,36 @@ class Store:
             "sent_nid": head["sent_nid"] if head else None,
             "first_seen": head["first_seen"] if head else None,
         }
+
+    def record_sighting(self, item, source):
+        canonical = canonical_url(item.get("url"))
+        self.db.execute("""
+            INSERT OR IGNORE INTO sightings(nid,source,ts)
+            SELECT nid,?,? FROM items WHERE uid=? OR (curl=? AND curl!='') ORDER BY nid LIMIT 1
+        """, (source, utc_now(), item["uid"], canonical))
+        self.db.commit()
+
+    def control_results(self):
+        return self.db.execute("""
+            SELECT c.url,c.day,c.reference,min(i.discovered) found,
+                   min(coalesce(i.sent_at,s.sent_at)) delivered
+              FROM control_events c LEFT JOIN items i ON i.curl=c.url OR i.url=c.url
+              LEFT JOIN stories s ON i.story_id=s.story_id
+             WHERE c.day>=date('now','+3 hours','-6 days') GROUP BY c.url ORDER BY c.day DESC""").fetchall()
+
+    def accelerating(self, story_id):
+        """Multiple new outlets in an hour versus their previous five-hour pace."""
+        if not story_id:
+            return False
+        row = self.db.execute("""
+            SELECT count(DISTINCT CASE WHEN julianday(ts)>=julianday('now','-1 hour') THEN source END),
+                   count(DISTINCT CASE WHEN julianday(ts)<julianday('now','-1 hour') THEN source END)
+            FROM (
+                SELECT source,ts FROM story_items WHERE story_id=?
+                UNION ALL SELECT h.source,h.ts FROM sightings h JOIN items i ON i.nid=h.nid WHERE i.story_id=?
+            ) WHERE julianday(ts)>=julianday('now','-6 hours')
+        """, (story_id,story_id)).fetchone()
+        return row[0] >= 2 and row[0] > row[1] / 5
 
     def story_carriers(self, story_id):
         """(source, group) pairs carrying a story."""
@@ -773,7 +812,7 @@ class Store:
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(hours=hours)).isoformat(timespec="seconds")
         rows = self.db.execute(
-            "SELECT nid, title, summary, source, story_id, sent_at FROM items "
+            "SELECT nid, title, summary, source, source_group, url, story_id, sent_at FROM items "
             "WHERE status='sent' AND sent_at >= ? ORDER BY sent_at DESC LIMIT ?",
             (cutoff, limit)).fetchall()
         return [dict(r) for r in rows]

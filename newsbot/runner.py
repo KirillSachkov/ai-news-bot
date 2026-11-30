@@ -24,7 +24,7 @@ import traceback
 import queue
 from datetime import datetime, timedelta, timezone
 
-from . import pipeline, render
+from . import pipeline, render, preferences
 from .store import Store, utc_now
 
 HELP = (
@@ -36,6 +36,11 @@ HELP = (
     "/pause — пауза до /resume\n"
     "/resume — снять паузу\n"
     "/mute 2 — тишина 2 часа\n"
+    "/profile — интересы; /prefer текст — добавить; /undo — отменить последнее изменение\n"
+    "/settings — настройки числа карточек и времени дайджеста\n"
+    "/follow или /unfollow handle — автор Bluesky\n"
+    "/sourceon или /sourceoff имя — источник; /coverage — статистика за неделю\n"
+    "/control URL [дата] [канал] — добавить контрольное событие\n"
     "/help — эта справка"
 )
 
@@ -44,8 +49,10 @@ class Runner:
     def __init__(self, tg, store, sources, cfg, llm=None, verbose=True):
         self.tg = tg
         self.store = store
-        self.sources = sources
-        self.cfg = cfg
+        self.base_sources = list(sources)
+        self.sources = preferences.author_sources(sources, store)
+        import json
+        self.cfg = {**cfg, **json.loads(store.kv_get("delivery_settings", "{}"))}
         self.llm = llm
         self.verbose = verbose
         self.chat_id = store.kv_get("chat_id")
@@ -53,6 +60,7 @@ class Runner:
         self._stop = threading.Event()
         self._worker = None
         self._worker_store = None
+        self._worker_editor = llm
         self._last_stats = None
         self._fetch_lock = threading.Lock()
         self.next_fetch = 0.0
@@ -98,7 +106,7 @@ class Runner:
         with self._fetch_lock:
             started = time.time()
             stats = pipeline.collect(store, sources, self.cfg, verbose=False)
-            rank = pipeline.rerank_pending(store, self.sources, self.cfg, self.llm,
+            rank = pipeline.rerank_pending(store, self.sources, self.cfg, self._worker_editor,
                                            verbose=False, fast=fast)
             stats["editor"] = rank
             took = time.time() - started
@@ -118,11 +126,11 @@ class Runner:
         store = self._worker_store
         fast_interval = float(self.cfg.get("fast_interval_seconds", 90))
         full_interval = float(self.cfg.get("fetch_interval_seconds", 900))
-        fast = self.fast_sources()
 
         while not self._stop.is_set():
             try:
                 now = time.time()
+                fast = self.fast_sources()
                 if self._digest_requested.is_set():
                     self._digest_requested.clear()
                     stats = self._collect(store, self.sources, "digest")
@@ -178,11 +186,34 @@ class Runner:
                     self.tg.send_message(self.chat_id, "Сбор завершился ошибкой. Проверю источники в следующем обходе.")
                 elif self.is_paused():
                     self.tg.send_message(self.chat_id, "Сбор завершён. Доставка на паузе; /resume снимет её.")
-                elif not self.maybe_deliver(force=True):
+                elif not (self.send_digest() if self.cfg.get("digest_mode") else self.maybe_deliver(force=True)):
                     self.tg.send_message(self.chat_id, "Сбор завершён: новых записей %s. Сейчас нет кандидата для отправки; причины — /status."
                                          % (stats or {}).get("new", 0))
 
     # -------------------------------------------------------------- delivering
+    def send_digest(self):
+        if not self.chat_id or self.is_paused():
+            return 0
+        chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True)
+        if not chosen:
+            return 0
+        text, keyboard, rows = render.digest(self.store, chosen)
+        if not rows:
+            return 0
+        self.tg.send_message(self.chat_id, text, keyboard=keyboard)
+        for row in rows:
+            self.store.mark(row["nid"], "sent", sent=True, kind="digest")
+        return len(rows)
+
+    def scheduled_digest(self):
+        if not self.cfg.get("digest_mode") or self.is_paused() or not self.store.kv_get("bootstrap_done"):
+            return
+        now = datetime.now(timezone(timedelta(hours=3)))
+        day = now.date().isoformat()
+        if now.hour >= self.cfg.get("digest_hour_msk", 19) and self.store.kv_get("last_digest_day") != day:
+            if self.send_digest():
+                self.store.kv_set("last_digest_day", day)
+
     def maybe_deliver(self, force=False):
         if not self.chat_id:
             return 0
@@ -243,8 +274,67 @@ class Runner:
         if command in ("/start", "/help"):
             self.tg.send_message(chat_id, "Привет. Я присылаю новости по ИИ и разработке.\n\n" + HELP)
         elif command == "/status":
-            self.tg.send_message(chat_id, render.status_text(self.store, self.cfg, chat_id,
-                                                             fast=len(self.fast_sources()), sources=self.sources))
+            text = render.status_text(self.store, self.cfg, chat_id,
+                                      fast=len(self.fast_sources()), sources=self.sources)
+            if self.llm and getattr(self.llm, "provider", None) == "aitunnel":
+                usage = self.llm.usage_today()
+                text += ("\nAITUNNEL · %s · %s · сегодня %s/%s попыток, учтено %.3f ₽" % (
+                    render.esc(self.llm.model), "включён" if self.llm.enabled else "без ключа",
+                    usage["attempts"], self.llm.daily_calls, usage["cost_rub"]))
+            self.tg.send_message(chat_id, text)
+        elif command in ("/follow", "/unfollow", "/sourceon", "/sourceoff"):
+            message = preferences.update_sources(self.store, self.base_sources, command, text.partition(" ")[2].strip())
+            self.sources = preferences.author_sources(self.base_sources, self.store)
+            self.tg.send_message(chat_id, message)
+        elif command == "/control":
+            from .store import canonical_url
+            from urllib.parse import urlsplit
+            from datetime import date
+            fields = text.split()
+            try:
+                url = canonical_url(fields[1])
+                location = urlsplit(url)
+                if location.scheme not in ("https","http") or not location.hostname or len(url)>2048:
+                    raise ValueError()
+                day = date.fromisoformat(fields[2]) if len(fields)>2 else datetime.now(timezone(timedelta(hours=3))).date()
+                reference = fields[3][:60] if len(fields)>3 else ""
+                self.store.db.execute("INSERT OR REPLACE INTO control_events VALUES (?,?,?)",
+                                      (url,day.isoformat(),reference))
+                self.store.db.commit()
+                self.tg.send_message(chat_id, "Сохранил контрольное событие для /coverage.")
+            except (ValueError, IndexError):
+                self.tg.send_message(chat_id, "/control URL_первоисточника [ГГГГ-ММ-ДД] [канал]")
+        elif command == "/coverage":
+            for part in render.message_parts(render.coverage(self.store)):
+                self.tg.send_message(chat_id, part)
+        elif command == "/profile":
+            rules = preferences.rules(self.store)
+            lines = ["Агенты и инструменты разработки, тарифы, лимиты, исследования и заметные события."]
+            lines.extend("• %s (%s)" % (render.esc(r["text"]), preferences.LABELS[r["mode"]]) for r in rules)
+            for part in render.message_parts("\n".join(lines)):
+                self.tg.send_message(chat_id, part)
+        elif command == "/undo":
+            result = preferences.undo(self.store)
+            self.tg.send_message(chat_id, "Вернул предыдущие интересы." if result else "История изменений пуста.")
+        elif command == "/settings":
+            import json
+            limits = {"digest_hour_msk":(0,23), "digest_items":(1,10), "breaking_max_per_day":(0,10)}
+            args = text.split()[1:]
+            saved = json.loads(self.store.kv_get("delivery_settings", "{}"))
+            if len(args) == 2 and args[0] in limits and args[1].isascii() and args[1].isdigit():
+                low, high = limits[args[0]]
+                if low <= int(args[1]) <= high:
+                    saved[args[0]] = int(args[1])
+                    self.store.kv_set("delivery_settings", json.dumps(saved))
+                    self.cfg.update(saved)
+            self.tg.send_message(chat_id, "Команда: /settings параметр число\n" +
+                "\n".join("%s = %s (%s–%s)" % (k, self.cfg.get(k), *bounds) for k,bounds in limits.items()))
+        elif command == "/prefer" or (text and not text.startswith("/")):
+            value = text.partition(" ")[2] if command == "/prefer" else text
+            changed = preferences.save(self.store, value)
+            self.tg.send_message(chat_id, ("Запомнил. /undo отменит это изменение.\n" +
+                "\n".join("• %s — %s" % (preferences.LABELS[r["mode"]], render.esc(r["text"])) for r in changed))
+                if changed else "Напиши короткое правило. В профиле помещается до 24 правил.")
         elif command == "/sources":
             for part in render.message_parts(render.sources_text(self.store, self.sources)):
                 self.tg.send_message(chat_id, part)
@@ -299,10 +389,11 @@ class Runner:
             self.tg.answer_callback(callback_id, "Это личный бот.")
             return
         parts = data.split("|")
-        if len(parts) != 3 or parts[0] != "fb" or parts[1] not in ("g", "b"):
+        if len(parts) != 3 or parts[0] not in ("fb","why") or parts[1] not in ("g", "b", "k", "t", "v", "a", "r"):
             self.tg.answer_callback(callback_id, "Не понял команду")
             return
-        verdict = "good" if parts[1] == "g" else "bad"
+        verdict = {"g":"good", "b":"bad", "k":"known", "t":"offtopic",
+                   "v":"vague", "a":"ad", "r":"repeat"}[parts[1]]
         try:
             nid = int(parts[2])
         except ValueError:
@@ -312,6 +403,16 @@ class Runner:
         row = self.store.item(nid)
         if not row or row.get("status") != "sent":
             self.tg.answer_callback(callback_id, "Новость не найдена")
+            return
+        if parts[0] == "why":
+            if row.get("feedback") != "bad" or verdict not in ("offtopic","vague","ad","repeat"):
+                self.tg.answer_callback(callback_id, "Причина уже учтена")
+                return
+            self.store.set_feedback(nid, verdict)
+            if self.cfg.get("learning") and verdict == "offtopic":
+                rubric = (pipeline.get_verdict(self.store, nid) or {}).get("rubric")
+                self.store.bump_weight("rubric", rubric, -0.35)
+            self.tg.answer_callback(callback_id,"Причину сохранил")
             return
         if row.get("feedback"):
             self.tg.answer_callback(callback_id, "Уже оценено: %s"
@@ -326,18 +427,27 @@ class Runner:
         blob = "%s %s" % (row.get("title") or "", row.get("summary") or "")
         keywords = list(scoring._keyword_hits(blob.lower()).keys())
         self.store.set_feedback(nid, verdict, keywords)
+        if verdict == "bad" and message_id:
+            self.tg.send_message(chat_id, "Почему мимо? Можно пропустить.", keyboard={"inline_keyboard":[
+                [{"text":label,"callback_data":"why|%s|%s" % (code,nid)} for code,label in
+                 (("t","Тема"),("v","Мало фактов"),("a","Реклама"),("r","Повтор"))]]})
 
         # learn: nudge this source and the terms the model/heuristic reacted to
         delta = 0.25 if verdict == "good" else -0.35
-        if self.cfg.get("learning", True):
+        if self.cfg.get("learning", True) and verdict == "known":
+            self.store.bump_weight("late", row["source"], -0.25)
+        elif self.cfg.get("learning", True):
             self.store.bump_weight("source", row["source"], delta)
+            if verdict == "good":
+                rubric = (pipeline.get_verdict(self.store, nid) or {}).get("rubric")
+                self.store.bump_weight("rubric", rubric, 0.25)
             for term in keywords[:8]:
                 self.store.bump_weight("kw", term, delta * 0.6)
 
         self.tg.answer_callback(
-            callback_id, "Спасибо, учёл" if verdict == "good" else "Понял, буду резать такое")
+            callback_id, {"good":"Спасибо, учёл", "known":"Учёл задержку источника"}.get(verdict,"Учёл оценку"))
 
-        if chat_id and message_id:
+        if chat_id and message_id and not (message.get("text") or "").startswith("Дайджест"):
             original = (message.get("text") or "")
             label = render.VERDICT_LABEL.get(verdict, verdict)
             # The vote buttons go away, the source link stays: the card is
@@ -351,6 +461,27 @@ class Runner:
             except Exception:
                 pass
         self.log("feedback nid=%s verdict=%s source=%s" % (nid, verdict, row["source"]))
+
+    def channel_post(self, message):
+        chat = message.get("chat") or {}
+        channel_id = chat.get("id")
+        if (chat.get("type") != "channel" or channel_id not in self.cfg.get("authorized_channel_ids", [])
+                or message.get("forward_origin") or message.get("has_protected_content")):
+            return
+        text = (message.get("text") or message.get("caption") or "").strip()
+        handle = chat.get("username")
+        if not text or not handle or not message.get("date") or not message.get("message_id"):
+            return
+        source = "publisher:" + str(channel_id)
+        url = "https://t.me/%s/%s" % (handle,message["message_id"])
+        item = {"uid":source + ":" + str(message["message_id"]), "title":text.splitlines()[0][:150],
+                "summary":text[:1400], "url":url, "source":source, "source_group":"publisher",
+                "published":datetime.fromtimestamp(message["date"], timezone.utc).isoformat(), "extra":{}}
+        if pipeline.is_fresh_enough(item, self.cfg):
+            nid = self.store.add_item(item)
+            if nid:
+                self.store.assign_story(nid,item["title"],text,source,"publisher")
+                self.store.touch_source_ok(source,"publisher")
 
     def poll_updates(self):
         offset = self.store.kv_get("update_offset")
@@ -367,6 +498,8 @@ class Runner:
             try:
                 if "message" in update:
                     self.handle_message(update["message"])
+                elif "channel_post" in update:
+                    self.channel_post(update["channel_post"])
                 elif "callback_query" in update:
                     self.handle_callback(update["callback_query"])
             except Exception:
@@ -389,6 +522,10 @@ class Runner:
         # One blocking sweep first, so /digest-worthy state exists immediately
         # and bootstrap has real numbers; the worker takes over after that.
         self._worker_store = Store(self.store.path)
+        if self.llm and hasattr(self.llm, "store"):
+            from copy import copy
+            self._worker_editor = copy(self.llm)
+            self._worker_editor.store = self._worker_store
         self.start_worker()
         try:
             while True:
@@ -397,6 +534,7 @@ class Runner:
                 try:
                     self.finish_collections()
                     self.maybe_deliver()
+                    self.scheduled_digest()
                 except KeyboardInterrupt:
                     raise
                 except Exception:

@@ -70,7 +70,7 @@ class Telegram:
 
     def get_updates(self, offset=None, timeout=25):
         payload = {"timeout": timeout, "allowed_updates":
-                   ["message", "callback_query"]}
+                   ["message", "callback_query", "channel_post"]}
         if offset is not None:
             payload["offset"] = offset
         return self.call("getUpdates", **payload)

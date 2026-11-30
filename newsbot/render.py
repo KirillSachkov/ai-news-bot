@@ -27,7 +27,7 @@ LEGACY_CATEGORY = {"model": "release", "research": "breakthrough", "product": "r
 CHANNEL_LABEL = {"codecamp": "в духе @codecamp", "data_secrets": "в духе @data_secrets",
                  "both": "для обоих каналов"}
 
-VERDICT_LABEL = {"good": "✅ Полезно", "bad": "❌ Не то"}
+VERDICT_LABEL = {"good": "✅ Полезно", "bad": "❌ Не то", "known":"Уже знал", "offtopic":"Не моя тема", "vague":"Мало фактов", "ad":"Реклама", "repeat":"Повтор"}
 
 
 def esc(value):
@@ -180,10 +180,37 @@ def feedback_keyboard(nid, url=None, verdict=None):
         {"text": "\U0001F44D Полезно", "callback_data": "fb|g|%s" % nid},
         {"text": "\U0001F44E Не то", "callback_data": "fb|b|%s" % nid},
     ]
+    row1.append({"text":"Уже знал", "callback_data":"fb|k|%s" % nid})
     rows = [row1]
     if link_row:
         rows.append(link_row)
     return {"inline_keyboard": rows}
+
+
+def digest(store, chosen):
+    from . import pipeline
+    lines = ["<b>Дайджест</b>"]
+    buttons = []
+    rows = []
+    for number, (_, _, row) in enumerate(chosen, 1):
+        verdict = pipeline.get_verdict(store, row["nid"]) or {}
+        title = esc_clip(verdict.get("title_ru") or row["title"], 120)
+        summary = esc_clip(verdict.get("summary_ru") or row.get("summary") or "", 220)
+        url = row.get("url") or ""
+        if not url.startswith(("http://","https://")):
+            continue
+        carriers = store.story_stats(row.get("story_id"))
+        context = (" · обсуждают в %s источниках" % carriers["sources"]
+                   if carriers["sources"] >= 2 else "")
+        part = '%d. <b>%s</b>\n%s\n<a href="%s">%s</a>%s' % (
+            number, title, summary, html.escape(url, quote=True), esc_clip(row["source"], 40), context)
+        if len("\n\n".join(lines + [part])) > 3950:
+            break
+        lines.append(part)
+        buttons.append([{"text":"%s %s" % (number, label), "callback_data":"fb|%s|%s" % (code,row["nid"])}
+                        for code,label in (("g","👍"),("b","👎"),("k","Уже знал"))])
+        rows.append(row)
+    return "\n\n".join(lines), {"inline_keyboard":buttons}, rows
 
 
 def rated_text(original_text, verdict_label):
@@ -191,6 +218,30 @@ def rated_text(original_text, verdict_label):
     # already gone, so a bare "<" or "&" in a headline would break HTML parsing
     # and the edit — and with it the source button — would fail silently.
     return "%s\n\n<b>%s</b>" % (esc(original_text), esc(verdict_label))
+
+
+def coverage(store):
+    lines = ["<b>Покрытие за 7 дней</b>", "Источник · найдено · доставлено · полезно · уже знал"]
+    from datetime import date, datetime, timedelta, timezone
+    events = store.control_results()
+    on_time = 0
+    misses = []
+    for event in events:
+        sent = datetime.fromisoformat(event["delivered"]) if event["delivered"] else None
+        if sent and sent.astimezone(timezone(timedelta(hours=3))).date() <= date.fromisoformat(event["day"]):
+            on_time += 1
+        else:
+            stage = "позже" if sent else ("в очереди/отфильтровано" if event["found"] else "не найдено по ссылке")
+            misses.append("· %s %s — %s" % (esc(event["reference"]),esc_clip(event["url"],220),stage))
+    lines.insert(1, "Контрольные сюжеты, доставлены раньше или в тот же день: %s/%s" % (on_time,len(events)))
+    lines[2:2] = misses[:10]
+    rows = store.db.execute("""
+        SELECT source, count(*) n, sum(status='sent') delivered,
+               sum(feedback='good') good, sum(feedback='known') late
+          FROM items WHERE julianday(discovered) >= julianday('now','-7 days')
+          GROUP BY source ORDER BY delivered DESC,n DESC LIMIT 30""")
+    lines.extend("%s · %s · %s · %s · %s" % (esc(r[0]),r[1],r[2],r[3] or 0,r[4] or 0) for r in rows)
+    return "\n".join(lines)
 
 
 def status_text(store, cfg, chat_id=None, fast=None, sources=None):
@@ -244,6 +295,11 @@ def status_text(store, cfg, chat_id=None, fast=None, sources=None):
             selection.get("waiting_repeat", 0)))
         lines.append("слотов сейчас с учётом часа и суток: обычных %s, срочных %s" % (
             selection.get("normal_budget", 0), selection.get("breaking_budget", 0)))
+    if cfg.get("digest_mode"):
+        lines.append("Дайджест: %02d:00 МСК, до %d пунктов. /settings · /coverage" %
+                     (cfg.get("digest_hour_msk",19),cfg.get("digest_items",5)))
+    if store.kv_get("editor_unavailable_at"):
+        lines.append("Последняя ошибка редактора: %s" % esc(store.kv_get("editor_unavailable_at")))
     if store.kv_get("paused") == "1":
         lines.append("доставка на паузе")
     if store.kv_get("muted_until"):

@@ -504,6 +504,7 @@ ADAPTERS = {
                                                   topic=source.get("topic")),
     "rss": lambda source: rss(source["url"], source.get("limit")),
     "hn_front_page": lambda source: hn_front_page(source.get("limit", 25)),
+    "hn_new": lambda source: _hn("story", source.get("limit", 40), by_date=True),
     "hn_show": lambda source: hn_show(source.get("limit", 20)),
     "hf_daily_papers": lambda source: hf_daily_papers(source.get("limit", 20)),
     "hf_trending_models": lambda source: hf_trending_models(source.get("limit", 15)),

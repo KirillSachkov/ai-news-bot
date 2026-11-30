@@ -222,6 +222,8 @@ def restricted(row, cfg):
         host = (urlsplit(row.get("url") or "").hostname or "").lower()
     except ValueError:
         return True
+    if row.get("source") in cfg.get("inactive_owner_sources", ()):
+        return True
     if row.get("source_group") == "publisher" and str(row.get("source", "")).startswith("publisher:"):
         return row["source"] not in {"publisher:%s" % c for c in cfg.get("authorized_channel_ids", [])}
     return (str(row.get("source", "")).startswith(("tg_", "x_"))
@@ -697,6 +699,13 @@ def effective_score(row, store, cfg, stats=None, verdict=None, references=None):
     reference channel carrying it is the measure of "it is on format".
     """
     value = base_score(row, store, cfg, verdict=verdict)
+    if verdict:
+        from .preferences import rules, priority
+        mode = priority(rules(store), row)
+        value += {"less":-3, "more":1, "urgent":2}.get(mode, 0)
+        if cfg.get("learning"):
+            learned = store.weights().get("rubric", {}).get(verdict.get("rubric"), (0, 0))[0]
+            value += max(-1, min(1, learned))
     if stats is None:
         stats = story_view(store, row.get("story_id"), references)
     if stats.get("groups", 0) >= int(cfg.get("corroboration_min_groups", 2)):
@@ -870,11 +879,6 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         mode = priority(user_rules, row)
         if template:
             value = max(value, min_score)
-        if verdict:
-            value += {"less": -3, "more": 1, "urgent": 2}.get(mode, 0)
-        if cfg.get("learning") and verdict:
-            learned = weights.get("rubric", {}).get(verdict.get("rubric"), (0, 0))[0]
-            value += max(-1, min(1, learned))
         if value < min_score:
             reasons["below_threshold"] += 1
             continue

@@ -93,6 +93,21 @@ def _score_text(value):
     return ("%d" % number) if number == int(number) else ("%.1f" % number)
 
 
+def fallback_copy(item):
+    """Short, attributable Russian framing for an untranslated original."""
+    title = item.get("title") or "Новый материал"
+    if (item.get("extra") or {}).get("price_change"):
+        return title, item.get("summary") or ""
+    if any("а" <= c.lower() <= "я" for c in title):
+        return title, item.get("summary") or ""
+    source = item.get("source") or "источник"
+    if source.endswith("_status"):
+        return "Обновление статуса сервиса", "Сообщение оператора: " + title
+    if source.endswith(("_releases", "_cli", "_changelog")) or source in ("gh_claude_code","codex_product","t3_code"):
+        return "Изменение продукта", "Разработчик опубликовал обновление: " + title
+    return "Новый материал", "Заголовок первоисточника: " + title
+
+
 def item_card(item, verdict=None, breaking=False, reason=None, story=None):
     """Render one news card as Telegram HTML text.
 
@@ -105,9 +120,10 @@ def item_card(item, verdict=None, breaking=False, reason=None, story=None):
     story = story or {}
     icon, label = RUBRIC[rubric_of(verdict)]
     prefix = "\U0001F525 " if breaking else ""
-    title = esc_clip(verdict.get("title_ru") or item.get("title") or "Без заголовка", 300)
+    fallback_title, fallback_body = fallback_copy(item) if not verdict else (item.get("title"),item.get("summary"))
+    title = esc_clip(verdict.get("title_ru") or fallback_title or "Без заголовка", 300)
 
-    body = verdict.get("summary_ru") or item.get("summary") or ""
+    body = verdict.get("summary_ru") or fallback_body or ""
     body = esc_clip(body.strip(), 1800)
 
     lines = ["%s%s <b>%s</b>" % (prefix, icon, title)]
@@ -194,8 +210,9 @@ def digest(store, chosen):
     rows = []
     for number, (_, _, row) in enumerate(chosen, 1):
         verdict = pipeline.get_verdict(store, row["nid"]) or {}
-        title = esc_clip(verdict.get("title_ru") or row["title"], 120)
-        summary = esc_clip(verdict.get("summary_ru") or row.get("summary") or "", 220)
+        fallback_title, fallback_body = fallback_copy(row) if not verdict else (row["title"],row.get("summary"))
+        title = esc_clip(verdict.get("title_ru") or fallback_title, 120)
+        summary = esc_clip(verdict.get("summary_ru") or fallback_body or "", 220)
         url = row.get("url") or ""
         if not url.startswith(("http://","https://")):
             continue
@@ -298,6 +315,8 @@ def status_text(store, cfg, chat_id=None, fast=None, sources=None):
     if cfg.get("digest_mode"):
         lines.append("Дайджест: %02d:00 МСК, до %d пунктов. /settings · /coverage" %
                      (cfg.get("digest_hour_msk",19),cfg.get("digest_items",5)))
+    if store.kv_get("digest_inflight"):
+        lines.append("Подтверждение дайджеста не получено. Сверь чат: /delivery received или /delivery retry.")
     if store.kv_get("editor_unavailable_at"):
         lines.append("Последняя ошибка редактора: %s" % esc(store.kv_get("editor_unavailable_at")))
     if store.kv_get("paused") == "1":

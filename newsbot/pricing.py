@@ -76,6 +76,6 @@ def changes(store, source, observed):
             if store.add_item(item) is None:
                 raise RuntimeError("could not persist price change")
             items.append(item)
-    if observed != previous:
-        store.kv_set(key, json.dumps({"prices":observed, "at":now, "revision":revision}))
+    store.kv_set(key, json.dumps({"prices":observed, "at":now,
+                                 "revision":revision if observed != previous else old["revision"]}))
     return items

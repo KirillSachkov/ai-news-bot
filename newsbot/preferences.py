@@ -73,10 +73,16 @@ def update_sources(store, sources, cmd, arg):
         arg = arg.lower().lstrip("@")
         if len(arg) > 253 or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", arg):
             return "Укажи Bluesky handle, например /follow simonwillison.net."
-        add = cmd == "/follow"
+        base = next((s for s in sources if s.get("type") == "bsky_user" and s.get("handle") == arg), None)
+        if base:
+            key, arg, add = "muted_sources", base["name"], cmd == "/unfollow"
+        else:
+            add = cmd == "/follow"
     else:
         key = "muted_sources"
-        if arg not in {s["name"] for s in sources}:
+        all_names = {s["name"] for s in sources}
+        all_names.update("author_" + a for a in json.loads(store.kv_get("author_handles","[]")))
+        if arg not in all_names:
             return "Укажи имя из /sources."
         add = cmd == "/sourceoff"
     values = set(json.loads(store.kv_get(key, "[]")))

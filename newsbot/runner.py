@@ -53,6 +53,7 @@ class Runner:
         self.sources = preferences.author_sources(sources, store)
         import json
         self.cfg = {**cfg, **json.loads(store.kv_get("delivery_settings", "{}"))}
+        self.cfg["inactive_owner_sources"] = json.loads(store.kv_get("muted_sources","[]"))
         self.llm = llm
         self.verbose = verbose
         self.chat_id = store.kv_get("chat_id")
@@ -191,18 +192,22 @@ class Runner:
                                          % (stats or {}).get("new", 0))
 
     # -------------------------------------------------------------- delivering
-    def send_digest(self):
+    def send_digest(self, day=None):
         if not self.chat_id or self.is_paused():
             return 0
         chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True)
         if not chosen:
             return 0
         text, keyboard, rows = render.digest(self.store, chosen)
-        if not rows:
+        if not self.store.reserve_digest(rows, day):
             return 0
-        self.tg.send_message(self.chat_id, text, keyboard=keyboard)
-        for row in rows:
-            self.store.mark(row["nid"], "sent", sent=True, kind="digest")
+        from .telegram import RejectedMessage
+        try:
+            self.tg.send_message(self.chat_id, text, keyboard=keyboard)
+        except RejectedMessage:
+            self.store.finish_digest(False)
+            raise
+        self.store.finish_digest(True)
         return len(rows)
 
     def scheduled_digest(self):
@@ -211,8 +216,7 @@ class Runner:
         now = datetime.now(timezone(timedelta(hours=3)))
         day = now.date().isoformat()
         if now.hour >= self.cfg.get("digest_hour_msk", 19) and self.store.kv_get("last_digest_day") != day:
-            if self.send_digest():
-                self.store.kv_set("last_digest_day", day)
+            self.send_digest(day)
 
     def maybe_deliver(self, force=False):
         if not self.chat_id:
@@ -284,7 +288,9 @@ class Runner:
             self.tg.send_message(chat_id, text)
         elif command in ("/follow", "/unfollow", "/sourceon", "/sourceoff"):
             message = preferences.update_sources(self.store, self.base_sources, command, text.partition(" ")[2].strip())
+            import json
             self.sources = preferences.author_sources(self.base_sources, self.store)
+            self.cfg["inactive_owner_sources"] = json.loads(self.store.kv_get("muted_sources","[]"))
             self.tg.send_message(chat_id, message)
         elif command == "/control":
             from .store import canonical_url
@@ -307,6 +313,13 @@ class Runner:
         elif command == "/coverage":
             for part in render.message_parts(render.coverage(self.store)):
                 self.tg.send_message(chat_id, part)
+        elif command == "/delivery":
+            action = text.partition(" ")[2].strip()
+            if self.store.kv_get("digest_inflight") and action in ("received","retry"):
+                self.store.finish_digest(action == "received")
+                self.tg.send_message(chat_id,"Статус доставки обновлён.")
+            else:
+                self.tg.send_message(chat_id,"При неопределённой доставке проверь чат. /delivery received подтверждает получение; /delivery retry возвращает записи в очередь.")
         elif command == "/profile":
             rules = preferences.rules(self.store)
             lines = ["Агенты и инструменты разработки, тарифы, лимиты, исследования и заметные события."]

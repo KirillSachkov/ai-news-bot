@@ -278,6 +278,11 @@ class Store:
             except sqlite3.OperationalError:
                 pass  # column or index already present
         self.db.commit()
+        if not self.kv_get("canonical_utm_v2"):
+            with self.db:
+                for row in self.db.execute("SELECT nid,url FROM items WHERE lower(curl) LIKE '%utm_%'"):
+                    self.db.execute("UPDATE items SET curl=? WHERE nid=?", (canonical_url(row["url"]),row["nid"]))
+                self.db.execute("INSERT OR REPLACE INTO kv VALUES ('canonical_utm_v2','1')")
 
     # ------------------------------------------------------------------ items
     def add_item(self, item, score_row=None):
@@ -430,6 +435,44 @@ class Store:
             else:
                 self.db.execute("UPDATE items SET status=? WHERE nid=?", (status, nid))
             self.db.commit()
+
+    def reserve_digest(self, rows, day=None):
+        nids = [row["nid"] for row in rows]
+        if not nids:
+            return False
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.kv_get("digest_inflight") or (day and self.kv_get("last_digest_day") == day):
+                return False
+            ids = ",".join("?" for _ in nids)
+            count = self.db.execute("SELECT count(*) FROM items WHERE status='pending' AND nid IN (" + ids + ")",
+                                    nids).fetchone()[0]
+            if count != len(nids):
+                return False
+            self.db.execute("UPDATE items SET status='digest_sending' WHERE nid IN (" + ids + ")", nids)
+            self.db.execute("INSERT OR REPLACE INTO kv VALUES ('digest_inflight',?)",
+                            (json.dumps({"ids":nids,"day":day}),))
+        return True
+
+    def finish_digest(self, delivered):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            raw = self.kv_get("digest_inflight")
+            if not raw:
+                return
+            attempt = json.loads(raw)
+            stamp = utc_now()
+            for nid in attempt["ids"]:
+                if not delivered:
+                    self.db.execute("UPDATE items SET status='pending' WHERE nid=?", (nid,))
+                    continue
+                self.db.execute("UPDATE items SET status='sent',sent_at=? WHERE nid=?", (stamp,nid))
+                self.db.execute("INSERT INTO sends(ts,nid,kind) VALUES (?,?,'digest')",(stamp,nid))
+                self.db.execute("UPDATE stories SET sent_nid=?,sent_at=? WHERE story_id="
+                                "(SELECT story_id FROM items WHERE nid=?) AND sent_nid IS NULL",(nid,stamp,nid))
+            if delivered and attempt["day"]:
+                self.db.execute("INSERT OR REPLACE INTO kv VALUES ('last_digest_day',?)", (attempt["day"],))
+            self.db.execute("DELETE FROM kv WHERE k='digest_inflight'")
 
     def mark_all_pending_dropped(self, reason="bootstrap"):
         self.db.execute(

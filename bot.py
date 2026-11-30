@@ -122,10 +122,13 @@ def cmd_whoami(args):
     for update in updates:
         message = update.get("message") or {}
         chat = message.get("chat") or {}
-        if chat.get("id"):
+        if chat.get("id") and chat.get("type", "private") == "private":
             seen[chat["id"]] = chat.get("username") or chat.get("first_name") or "?"
     for chat_id, who in seen.items():
         print("chat_id=%s  (%s)" % (chat_id, who))
+    if not seen:
+        print("Пока нет личных сообщений. Отправь боту /start.")
+        return 0
     store.kv_set("chat_id", list(seen)[-1])
     print("\nsaved chat_id=%s to state" % list(seen)[-1])
     return 0
@@ -194,6 +197,12 @@ def _once_built(args, sources, cfg, store, tg, llm):
     if not args.dry_run and not store.kv_get("chat_id"):
         raise SystemExit("chat_id is unknown — send /start to the bot, run whoami")
 
+    runner = Runner(tg, store, sources, cfg, llm)
+    sources, cfg = runner.sources, runner.cfg
+    # A preview can read live feeds. Its temporary database must never acquire
+    # a paid reservation, since that reservation would disappear on exit.
+    if args.dry_run and getattr(llm, "provider", "") == "aitunnel":
+        offline = True
     print("fetching…" if not args.no_fetch else "skipping fetch (--no-fetch)")
     stats = {"fetched": 0, "new": 0, "ok": 0, "failed": 0, "errors": {}}
     if not args.no_fetch:
@@ -249,12 +258,13 @@ def _once_built(args, sources, cfg, store, tg, llm):
         return 0
 
     store.expire_pending(float(cfg.get("queue_ttl_hours", 8)))
+    if runner.is_paused():
+        return 0
     if pipeline.bootstrap(store, tg, store.kv_get("chat_id"), sources, stats, cfg,
                           verbose=True, llm=llm):
         return 0
-    chosen = pipeline.select_due(store, sources, cfg, llm=llm)
-    sent = pipeline.deliver(tg, store, store.kv_get("chat_id"), chosen, cfg, verbose=True,
-                            sources=sources)
+    sent = runner.maybe_deliver()
+    runner.scheduled_digest()
     print("delivered=%d" % sent)
     return 0
 
@@ -333,12 +343,14 @@ def cmd_judge(args):
     """Ask the editor about one headline, exactly as the pipeline would."""
     import re
 
-    _, _, _, _, llm = build(args)
+    _, cfg, _, _, llm = build(args)
     if not llm.enabled:
         print("Set the selected editor API key in .env")
         return 2
     item = {"uid": "cli:%s" % args.title, "title": args.title, "summary": args.summary or "",
             "source": args.source, "url": args.url or "", "published": None, "extra": {}}
+    if pipeline.restricted(dict(item, source_group=args.group), cfg):
+        raise SystemExit("Источник исключён из редакторской обработки")
     verdict = llm.judge(item, group=args.group, use_cache=False)
     print(json.dumps(verdict, ensure_ascii=False, indent=2))
     print("\n" + re.sub(r"</?[bi]>", "", render.item_card(item, verdict=verdict)))

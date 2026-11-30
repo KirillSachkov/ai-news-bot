@@ -117,3 +117,72 @@ class ConsentedInput(StoreCase):
         runner.channel_post(post)
         self.assertEqual(len(self.store.pending()),1)
         self.assertEqual(self.store.pending()[0]["url"],"https://t.me/project_feed/5")
+
+class DigestRecovery(StoreCase):
+    def test_uncertain_send_does_not_retry_same_digest_on_restart(self):
+        from test_audit import Transport
+        from test_editorial import CFG, judged
+        from newsbot.runner import Runner
+        self.store.kv_set("chat_id",1)
+        for t in ("First story","Second report"):
+            self.add(t, verdict=judged(8,t))
+        tg=Transport()
+        tg.fail=True
+        cfg=dict(CFG,digest_mode=True)
+        with self.assertRaises(RuntimeError):
+            Runner(tg,self.store,[],cfg).send_digest()
+        tg.fail=False
+        self.assertEqual(Runner(tg,self.store,[],cfg).send_digest(),0)
+        self.assertEqual(len(tg.messages),0)
+
+class Regressions(StoreCase):
+    def test_built_in_author_and_runtime_toggle(self):
+        from newsbot.runner import Runner
+        from test_audit import Transport
+        self.store.kv_set("chat_id", 1)
+        base=[{"name":"blogger","type":"bsky_user","handle":"developer.test"}]
+        r=Runner(Transport(),self.store,base,{})
+        def command(text): r.handle_message({"chat":{"id":1},"text":text})
+        command("/unfollow developer.test")
+        self.assertFalse(r.sources)
+        command("/follow developer.test")
+        command("/follow example.dev")
+        command("/sourceoff author_example.dev")
+        self.assertEqual(r.sources,base)
+        command("/sourceon author_example.dev")
+        self.assertEqual(len(r.sources),2)
+
+    def test_explicit_priority_reaches_repeat_checker_and_delivery(self):
+        from newsbot import pipeline, preferences
+        from test_editorial import FakeEditor, CFG, judged
+        editor=FakeEditor()
+        preferences.save(self.store,"Лимиты присылай сразу")
+        prev=self.add("Paper about mathematics",verdict=judged(8,"math paper"))
+        self.store.mark(prev,"sent",sent=True)
+        nid=self.add("Codex usage limits",verdict=judged(6,"usage limits"))
+        self.assertEqual(pipeline.check_repeats(self.store,[],CFG,editor),1)
+        selected=pipeline.select_due(self.store,[],CFG,llm=editor)
+        self.assertEqual(selected[0][2]["nid"],nid)
+
+    def test_online_tunnel_preview_cannot_reserve_in_temp_db(self):
+        from argparse import Namespace
+        from newsbot import pipeline
+        import bot
+        from test_editorial import CFG
+        from types import SimpleNamespace
+        editor=SimpleNamespace(provider="aitunnel", enabled=True,profile_tag="test")
+        with patch.object(pipeline,"rerank_pending",return_value={"scanned":0,"judged":0,"llm_calls":0}) as judge:
+            bot._once_built(Namespace(dry_run=True,no_fetch=True,offline=False,top=0),[],CFG,self.store,None,editor)
+        self.assertIsNone(judge.call_args.args[3])
+
+    def test_restart_normalizes_old_links(self):
+        from newsbot.store import Store
+        self.add("A control URL")
+        self.store.db.execute("DELETE FROM kv WHERE k='canonical_utm_v2'")
+        self.store.db.execute("UPDATE items SET url='https://example.com/1?utm_source=x',curl=url||'?utm_source=x'")
+        self.store.db.commit()
+        after=Store(self.store.path)
+        try:
+            self.assertTrue(after.exists_url("https://example.com/1"))
+        finally:
+            after.close()

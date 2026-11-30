@@ -44,7 +44,7 @@ class Prices(StoreCase):
         self.assertEqual(pricing.changes(self.store,source,later), [])
 
 class DigestContract(StoreCase):
-    def test_digest_bundles_two_stories_and_preserves_individual_feedback(self):
+    def test_digest_sends_a_separate_card_and_vote_row_for_each_story(self):
         from newsbot.runner import Runner
         from test_audit import Transport
         from test_editorial import judged, CFG
@@ -56,9 +56,13 @@ class DigestContract(StoreCase):
         runner = Runner(tg,self.store,[],dict(CFG,digest_mode=True,digest_items=5))
         self.assertEqual(runner.maybe_deliver(),0)
         self.assertEqual(runner.send_digest(),2)
-        self.assertEqual(len(tg.messages),1)
-        self.assertIn("MCP context", tg.messages[0][1])
-        self.assertIn("Cursor", tg.messages[0][1])
+        self.assertEqual(len(tg.messages),2)
+        self.assertEqual([m[2]["silent"] for m in tg.messages], [False, True])
+        for _, text, options in tg.messages:
+            self.assertTrue(text.startswith("<b>"))
+            self.assertEqual(len(options["keyboard"]["inline_keyboard"]), 1)
+            self.assertIn("\n\n", text)
+        self.assertNotEqual(tg.messages[0][2]["keyboard"], tg.messages[1][2]["keyboard"])
         self.assertEqual(runner.send_digest(),0)
 
 class AuthorSources(StoreCase):
@@ -194,3 +198,124 @@ class UncertainTransport(unittest.TestCase):
             with self.assertRaises(TelegramError):
                 Telegram("unit-test").send_message(1,"digest")
         self.assertEqual(wire.call_count,1)
+
+class CardBatchRecovery(StoreCase):
+    def test_confirm_middle_card_then_resume_only_remaining_card_quietly(self):
+        from newsbot.runner import Runner
+        from test_audit import Transport
+        from test_editorial import CFG, judged
+        self.store.kv_set("chat_id", 1)
+        nids = [self.add(t, verdict=judged(8,t)) for t in
+                ("Cursor workflows", "MCP compression", "Local assistants")]
+        tg = Transport()
+        send = tg.send_message
+        calls = []
+        def interrupted(*args, **kwargs):
+            calls.append(args[1])
+            if len(calls) == 2:
+                raise TimeoutError("unknown delivery")
+            return send(*args, **kwargs)
+        cfg = dict(CFG, digest_mode=True, digest_items=3)
+        tg.send_message = interrupted
+        with self.assertRaises(TimeoutError):
+            Runner(tg,self.store,[],cfg).send_digest("2026-11-30")
+        self.assertEqual(sum(self.store.item(n)["status"] == "sent" for n in nids),1)
+        runner = Runner(tg,self.store,[],cfg)
+        self.assertEqual(runner.send_digest("2026-11-30"),0)
+        runner.handle_message({"chat":{"id":1},"text":"/delivery received"})
+        self.assertEqual(runner.send_digest("2026-11-30"),1)
+        self.assertTrue(tg.messages[-1][2]["silent"])
+        self.assertEqual(self.store.kv_get("last_digest_day"),"2026-11-30")
+        self.assertTrue(all(self.store.item(n)["status"] == "sent" for n in nids))
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM sends").fetchone()[0],3)
+
+    def test_downvote_is_one_tap_and_old_digest_preserves_other_buttons(self):
+        from newsbot.runner import Runner
+        from test_audit import Transport
+        from newsbot import render
+        self.store.kv_set("chat_id",1)
+        nids = [self.add(t) for t in ("Alpha","Beta")]
+        for n in nids:
+            self.send(n)
+        tg = Transport()
+        runner = Runner(tg,self.store,[],{})
+        sections = [render.feedback_keyboard(n)["inline_keyboard"][0] for n in nids]
+        runner.handle_callback({"data":"fb|b|%s" % nids[0], "id":"cb",
+             "message":{"chat":{"id":1}, "message_id":3, "text":"Дайджест",
+                        "reply_markup":{"inline_keyboard":sections}}})
+        self.assertEqual(tg.messages,[])
+        self.assertEqual(tg.edits[-1][0][-1],{"inline_keyboard":sections[1:]})
+        self.assertEqual(self.store.item(nids[0])["feedback"],"bad")
+
+    def test_explicit_invalid_message_does_not_block_following_cards(self):
+        from newsbot.runner import Runner
+        from newsbot.telegram import InvalidCard
+        from test_audit import Transport
+        from test_editorial import CFG, judged
+        self.store.kv_set("chat_id", 1)
+        for t in ("Large language models", "Editor plugins", "Memory compression"):
+            self.add(t, verdict=judged(8,t))
+        tg = Transport()
+        send = tg.send_message
+        rejected = []
+        def reject_second(*args, **kwargs):
+            if len(tg.messages) == 1 and not rejected:
+                rejected.append(True)
+                raise InvalidCard("invalid message payload")
+            return send(*args, **kwargs)
+        tg.send_message = reject_second
+        runner = Runner(tg,self.store,[],dict(CFG,digest_mode=True))
+        self.assertEqual(runner.send_digest("2026-11-30"),2)
+        self.assertEqual(len(tg.messages),2)
+        self.assertTrue(tg.messages[1][2]["silent"])
+        self.assertFalse(self.store.kv_get("digest_queue"))
+        self.assertEqual(self.store.db.execute(
+            "SELECT count(*) FROM items WHERE status='rejected'").fetchone()[0],1)
+
+    def test_missing_link_is_rejected_before_digest_quota(self):
+        from newsbot.runner import Runner
+        from test_audit import Transport
+        from test_editorial import CFG, judged
+        self.store.kv_set("chat_id",1)
+        bad = self.add("Alpha model",verdict=judged(9))
+        self.store.set_url(bad,"")
+        self.add("Beta tools",verdict=judged(8))
+        tg = Transport()
+        self.assertEqual(Runner(tg,self.store,[],dict(CFG,digest_mode=True,digest_items=1)).send_digest(),1)
+        self.assertIn("Beta tools",tg.messages[0][1])
+
+    def test_title_only_and_truncated_russian_sources_have_finished_copy(self):
+        from newsbot import render
+        for summary in ("", "Незаконченный фрагмент...", "Незаконченный фрагмент"):
+            card = render.item_card({"title":"Обновление агента", "summary":summary,
+                                     "url":"https://example.com/one"})
+            self.assertIn("Подробности можно прочитать в источнике.",card)
+            self.assertNotIn("фрагмент",card)
+
+    def test_http_400_missing_chat_keeps_queue_until_chat_recovers(self):
+        import io
+        from urllib.error import HTTPError
+        from newsbot.telegram import RejectedMessage, Telegram
+        from newsbot.runner import Runner
+        from test_audit import Transport
+        from test_editorial import CFG, judged
+        self.store.kv_set("chat_id", 1)
+        for t in ("Local model","Editor plugins"):
+            self.add(t,verdict=judged(8,t))
+        cfg = dict(CFG,digest_mode=True)
+        error = HTTPError("https://example.test",400,"bad request",{},
+                          io.BytesIO(b'{"description":"Bad Request: chat not found"}'))
+        with patch("urllib.request.urlopen",side_effect=error):
+            with self.assertRaises(RejectedMessage):
+                Runner(Telegram("unit"),self.store,[],cfg).send_digest()
+        self.assertEqual(Runner(Transport(),self.store,[],cfg).send_digest(),2)
+
+    def test_http_400_malformed_entities_is_a_card_rejection(self):
+        import io
+        from urllib.error import HTTPError
+        from newsbot.telegram import InvalidCard, Telegram
+        error = HTTPError("https://example.test",400,"bad request",{},
+                          io.BytesIO(b"Bad Request: can't parse entities"))
+        with patch("urllib.request.urlopen",side_effect=error):
+            with self.assertRaises(InvalidCard):
+                Telegram("unit").send_message(1,"broken")

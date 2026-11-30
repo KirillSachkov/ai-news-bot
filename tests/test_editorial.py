@@ -306,9 +306,8 @@ class ReferenceChannelTest(StoreCase):
 
         chosen = self.select()
         self.assertEqual([row["nid"] for _, _, row in chosen], [nid])
-        card = render.item_card(chosen[0][2], verdict=pipeline.get_verdict(self.store, nid),
-                                story=story)
-        self.assertIn("@codecamp", card)
+        card = render.item_card(chosen[0][2], verdict=pipeline.get_verdict(self.store, nid))
+        self.assertNotIn("@codecamp", card)
 
     def test_reference_confirmation_opens_the_breaking_lane_for_a_strong_item(self):
         nid = self.add("Unsloth ships Dynamic 3.0 quantization for Qwen3.8",
@@ -329,17 +328,21 @@ class CardTest(unittest.TestCase):
                    "reason": "бесплатная замена платному софту",
                    "title_ru": "Нашли опенсорсный рекордер экрана",
                    "summary_ru": "Recordly умеет автозум на курсор."}
-        card = render.item_card(self.item, verdict=verdict,
-                                story={"sources": 2, "groups": 2, "reference": ["codecamp"]})
-        for part in ("8/10", "Полезное", "в духе @codecamp", "почему: бесплатная",
-                     "Recordly умеет", "уже написали: @codecamp", "источников: 2"):
-            self.assertIn(part, card)
+        card = render.item_card(self.item, verdict=verdict)
+        self.assertEqual(card, '<b>Нашли опенсорсный рекордер экрана</b>\n\n'
+                         'Recordly умеет автозум на курсор.\n\n'
+                         '<a href="https://github.com/example/recordly">GitHub · example/recordly</a>')
 
     def test_legacy_verdict_still_renders(self):
         card = render.item_card(self.item, verdict={"score": 6.5, "category": "model",
                                                     "title_ru": "Старый вердикт"})
-        self.assertIn("Релиз", card)
-        self.assertIn("6.5/10", card)
+        self.assertIn("<b>Старый вердикт</b>", card)
+
+    def test_cached_description_ends_on_complete_sentences(self):
+        body = "Модель Qwen3-0.6B занимает 12 КБ. Авторы llm.asm снизили затраты на 11,9%. За нед"
+        card = render.item_card(self.item, verdict={"summary_ru":body})
+        self.assertIn("Авторы llm.asm снизили затраты на 11,9%.", card)
+        self.assertNotIn("За нед", card)
 
     def test_card_escapes_html(self):
         card = render.item_card(dict(self.item, title="<script>x</script>"))
@@ -371,7 +374,7 @@ class EditorTest(unittest.TestCase):
         self.assertEqual(verdict["summary_ru"], "Главное:\n- пункт")
         self.assertEqual(verdict["title_ru"], "")
         self.assertIsInstance(verdict["event"], str)
-        self.assertIn("Главное:", render.item_card({"title": "t"}, verdict=verdict))
+        self.assertNotIn("- пункт", render.item_card({"title": "t"}, verdict=verdict))
 
     def test_judge_is_told_today_and_how_to_treat_old_events(self):
         # A rising repository is "found" today even when its story is days old:

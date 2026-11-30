@@ -845,6 +845,10 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
             if not dry:
                 store.mark(row["nid"], "signal")
             continue
+        if not render.source_link(row.get("url")):
+            if not dry:
+                store.mark(row["nid"], "rejected")
+            continue
         verdict = get_verdict(store, row["nid"])
         if too_old_to_send(row, cfg):
             if not dry:
@@ -960,7 +964,6 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
 def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
     from .http import final_url, google_news_url
 
-    references = reference_channels(sources)
     sent = 0
     for value, breaking, row in chosen:
         verdict = get_verdict(store, row["nid"])
@@ -976,9 +979,8 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
                 row["url"] = resolved
             elif verbose:
                 print("  [!] google link not resolved nid=%s" % row["nid"])
-        story = story_view(store, row.get("story_id"), references)
-        text = render.item_card(row, verdict=verdict, breaking=breaking, story=story)
-        keyboard = render.feedback_keyboard(row["nid"], row.get("url"))
+        text = render.item_card(row, verdict=verdict, breaking=breaking)
+        keyboard = render.feedback_keyboard(row["nid"])
         try:
             tg.send_message(chat_id, text, keyboard=keyboard)
         except Exception as exc:

@@ -34,7 +34,7 @@ class Transport:
     def answer_callback(self, cid, text):
         self.answers.append(text)
 
-    def edit_text(self, *args, **kwargs):
+    def edit_keyboard(self, *args, **kwargs):
         self.edits.append((args, kwargs))
 
     def get_updates(self, **kwargs):
@@ -263,14 +263,13 @@ class CommandsTest(StoreCase):
 
     def test_last_links_and_feedback_are_idempotent(self):
         nid=self.add('OpenAI launches something',verdict=judged(8));self.send(nid)
-        self.command('/last'); self.assertIn('Источник',json.dumps(self.tg.messages[-1],ensure_ascii=False))
+        self.command('/last'); self.assertIn('<a href=',self.tg.messages[-1][1])
         callback={'id':'x','data':'fb|g|%s'%nid,'message':{'message_id':7,'chat':{'id':1},'text':'A & B'}}
         self.runner.handle_callback(callback);self.runner.handle_callback(callback)
         self.assertEqual(self.store.counts()['feedback'],{'good':1})
         self.assertEqual(self.store.weights()['source']['techcrunch_ai'][1],1)
         self.assertEqual(len(self.tg.edits),1)
-        self.assertIn('&amp;',self.tg.edits[0][0][2])
-        self.assertIn('Источник',json.dumps(self.tg.edits[0],ensure_ascii=False))
+        self.assertEqual(self.tg.edits[0][0][2], {'inline_keyboard': []})
 
     def test_learning_off_still_records_vote_without_weights(self):
         self.runner.cfg['learning']=False

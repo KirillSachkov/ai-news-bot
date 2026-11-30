@@ -837,10 +837,48 @@
     {
       "name": "hn_incidents",
       "type": "hn_topic",
-      "query": "data breach",
+      "query": "breach",
       "group": "community",
       "weight": 1.1,
       "limit": 30,
+      "freshness_hours": 48
+    },
+    {
+      "name": "hn_hypothesis",
+      "type": "hn_topic",
+      "group": "community",
+      "weight": 1.1,
+      "query": "hypothesis",
+      "limit": 30,
+      "freshness_hours": 48
+    },
+    {
+      "name": "nplus1",
+      "type": "rss",
+      "group": "media",
+      "weight": 1.2,
+      "url": "https://nplus1.ru/rss",
+      "limit": 20,
+      "freshness_hours": 48,
+      "editorial_fallback": true
+    },
+    {
+      "name": "xakep_news",
+      "type": "rss",
+      "group": "media",
+      "weight": 1.2,
+      "url": "https://xakep.ru/feed/",
+      "limit": 20,
+      "freshness_hours": 48,
+      "editorial_fallback": true
+    },
+    {
+      "name": "habr_maths",
+      "type": "rss",
+      "group": "community",
+      "weight": 1.2,
+      "url": "https://habr.com/ru/rss/hubs/maths/articles/?fl=ru",
+      "limit": 20,
       "freshness_hours": 48
     },
     {

@@ -50,16 +50,8 @@ def fallback_copy(item):
     if any("а" <= c.lower() <= "я" for c in title):
         return title, item.get("summary") or ""
     source = item.get("source") or "источник"
-    topic = event_topic(item)
-    if topic and item.get("summary"):
-        # A degraded digest quotes the reporting outlet itself. Preserve the
-        # original caveat and avoid machine-invented details or translations.
-        label = {"cryptography":"Криптография", "mathematics":"Математика",
-                 "security":"Информационная безопасность"}[topic]
-        outlet = urlsplit(item.get("url") or "").hostname or source
-        summary = short_description(item["summary"])
-        if summary != "Подробности можно прочитать в источнике.":
-            return title, "%s · %s. %s" % (label, outlet, summary)
+    if event_topic(item) and publisher_excerpt(item):
+        return title, publisher_excerpt(item)
     if source.endswith("_status"):
         return "Обновление статуса сервиса", "Оператор сообщил об изменении: «%s»." % title
     if source.endswith(("_releases", "_cli", "_changelog")) or source in ("gh_claude_code","codex_product","t3_code"):
@@ -103,6 +95,17 @@ def short_description(text):
     if not result or len(result) > 600:
         return "Подробности можно прочитать в источнике."
     return result
+
+
+def publisher_excerpt(item):
+    """Only complete, non-repeated reporting can stand in for an edited summary."""
+    raw = (item.get("summary") or "").split("The post ")[0].strip()
+    excerpt = short_description(raw)
+    if excerpt == "Подробности можно прочитать в источнике.":
+        return ""
+    if excerpt.rstrip(" .") == (item.get("title") or "").rstrip(" ."):
+        return ""
+    return excerpt
 
 
 def item_card(item, verdict=None, breaking=False):

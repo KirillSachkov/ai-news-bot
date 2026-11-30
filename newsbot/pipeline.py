@@ -515,6 +515,9 @@ def collect(store, sources, cfg, verbose=False):
             item["source"] = name
             item["source_group"] = source.get("group")
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
+                if source.get("type") == "rss" and source.get("editorial_fallback") and render.publisher_excerpt(item):
+                    ensure_verdict_table(store)
+                    store.adopt_publisher_copy(item)
                 store.record_sighting(item, name)
                 stats["seen"] += 1
                 store.backfill_links(item["uid"], (item.get("extra") or {}).get("links"))
@@ -646,7 +649,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
         # Repeat decisions also use the paced allowance. A ready candidate
         # must get a chance to clear delivery before a backlog spends it.
         repeat_calls = 0
-        if cfg.get("editor_pacing_burst") and recent_sent(store, cfg):
+        if (cfg.get("editor_pacing_burst") and int(cfg.get("llm_repeat_checks_per_cycle", 6)) > 0
+                and recent_sent(store, cfg)):
             repeat_calls = check_repeats(store, sources, cfg, llm, limit=1)
         for row in ordered:
             if llm_used >= max_llm:
@@ -895,7 +899,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         template = trusted and (row.get("extra") or {}).get("price_change")
         publisher_digest = (digest and degraded and cfg.get("official_fallback") and not verdict
                             and source_cfg.get("type") == "rss" and source_cfg.get("editorial_fallback")
-                            and scoring.event_topic(row) and row.get("summary")
+                            and scoring.event_topic(row) and render.publisher_excerpt(row)
                             and row.get("score", 0) >= float(cfg.get("practical_min_heuristic", 2.5))
                             and freshness_age(row) is not None and priority(user_rules, row) != "less")
         fallback = publisher_digest or trusted and (template or (cfg.get("official_fallback") and degraded
@@ -938,11 +942,20 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         breaking = is_breaking_now(value, base, row, cfg, weights, stats, age, verdict)
         if (template or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True
-        if mode in ("less", "digest") or scoring.uncertain_event(row) or publisher_digest:
+        headline_tip = (row.get("source_group") == "community" and not row.get("summary")
+                        and scoring.event_topic(row))
+        if mode in ("less", "digest") or scoring.uncertain_event(row) or publisher_digest or headline_tip:
             breaking = False
         candidates.append((value, breaking, row, verdict))
     candidates.sort(key=lambda entry: (entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
+    # One of several digest places can surface a significant adjacent topic.
+    # All normal trust, score, freshness and repeat gates have already run.
+    if digest and normal_budget > 1:
+        event_index = next((i for i, (_, _, row, _) in enumerate(candidates)
+                            if scoring.event_topic(row) and priority(user_rules, row) != "less"), None)
+        if event_index is not None and event_index >= normal_budget:
+            candidates.insert(normal_budget - 1, candidates.pop(event_index))
     reasons["candidates"] = len(candidates)
 
     chosen = []

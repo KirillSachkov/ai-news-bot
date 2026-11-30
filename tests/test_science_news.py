@@ -10,9 +10,14 @@ CASES = {
     "Cryptography Incident Review Group": "cryptography",
     "Mathematicians prove a decades-old conjecture": "mathematics",
     "Supply chain compromise forces vendor to revoke signing keys": "security",
+    "Hackers breach US Air Force flagship Cloud One computing platform": "security",
+    "Северокорейские хакеры заразили более 7600 репозиториев на GitHub": "security",
     "Bitcoin price prediction: next breakout": None,
+    "How to protect customer data from ransomware": None,
     "How to prevent supply chain compromise": None,
+    "Cryptography Incident Review Group Review Group": None,
     "A survey of elliptic curve cryptography": None,
+    "Bitcoin price climbs after mathematical model predicts breakout": None,
     "A note on a theorem in number theory": None,
 }
 
@@ -22,6 +27,12 @@ class ScienceNews(StoreCase):
         for title, expected in CASES.items():
             with self.subTest(title=title):
                 self.assertEqual(score.event_topic({"title": title}), expected)
+
+    def test_preprint_needs_a_claim_with_scope_and_how_it_was_checked(self):
+        item = {"title":"The extended Riemann hypothesis for Dedekind zeta functions of totally real fields"}
+        self.assertIsNone(score.event_topic(item))
+        item["summary"] = "The paper proves that the zeros lie on the critical line. The proof is formalized in Lean 4."
+        self.assertEqual(score.event_topic(item), "mathematics")
 
     def test_topic_query_preserves_identity_and_original_destination(self):
         payload = {"hits": [{"objectID": "456", "title": CIRG,
@@ -66,6 +77,48 @@ class ScienceNews(StoreCase):
         self.assertNotIn("Новый материал", card)
         self.send(nid)
         self.assertEqual(pipeline.select_due(self.store,sources,cfg,llm=FakeJudge(),digest=True), [])
+
+    def test_editor_flags_encryption_claims_in_both_directions_only(self):
+        self.assertTrue(score.uncertain_event({"title":"RSA encryption has been broken"}))
+        self.assertFalse(score.uncertain_event({"title":"vLLM releases speculative decoding for Qwen"}))
+
+    def test_weak_or_truncated_publisher_abstract_cannot_qualify(self):
+        self.add(CIRG, source="cyberscoop", summary="A forthcoming group initiative…")
+        self.store.kv_set("editor_unavailable_at", iso())
+        sources = [{"name":"cyberscoop", "type":"rss", "editorial_fallback":True}]
+        cfg = dict(CFG, digest_mode=True, official_fallback=True)
+        pipeline.rerank_pending(self.store, sources, cfg)
+        self.assertEqual(pipeline.select_due(self.store,sources,cfg,llm=FakeJudge(),digest=True), [])
+
+    def test_rss_upgrades_a_community_tip_and_reaches_a_competitive_digest(self):
+        sources = [{"name":"hn_front","type":"hn_front_page","group":"community"},
+                   {"name":"cyberscoop","type":"rss","group":"media","editorial_fallback":True}]
+        def fetch(source, **kwargs):
+            publisher = source["type"] == "rss"
+            return [{"uid":source["name"]+"42", "source":source["name"], "title":CIRG,
+                     "url":"https://example.org/investigation", "published":iso(),
+                     "summary":"The group was formed on Monday. Rumors of a break remain unconfirmed." if publisher else ""}], None, {}
+        cfg = dict(CFG, digest_mode=True, official_fallback=True, digest_items=2)
+        with patch.object(pipeline, "fetch_source", side_effect=fetch):
+            stats = pipeline.collect(self.store, sources, cfg)
+        self.assertEqual((stats["new"], stats["seen"]), (1,1))
+        self.store.kv_set("editor_unavailable_at", iso())
+        for title in ("Anthropic updates Claude", "OpenAI increases limits", "Google publishes Gemini"):
+            self.add(title, verdict=judged(9,title))
+        pipeline.rerank_pending(self.store,sources,cfg)
+        picks = pipeline.select_due(self.store,sources,cfg,llm=FakeJudge(),digest=True)
+        self.assertEqual(len(picks), 2)
+        chosen = next(row for _, _, row in picks if row["source"] == "cyberscoop")
+        self.assertIn("remain unconfirmed", render.item_card(chosen))
+
+    def test_explicit_zero_repeat_budget_is_preserved_when_paced(self):
+        sent = self.add("Prior story", verdict=judged(8))
+        self.send(sent)
+        self.add("Distinct candidate", verdict=judged(9))
+        judge = FakeJudge()
+        pipeline.rerank_pending(self.store, [], dict(CFG, editor_pacing_burst=2,
+                                llm_repeat_checks_per_cycle=0), judge)
+        self.assertEqual(judge.calls, 0)
 
     def test_paced_budget_retains_calls_for_later_in_day(self):
         with patch.dict("os.environ", {"AITUNNEL_API_KEY":"test"}, clear=True):

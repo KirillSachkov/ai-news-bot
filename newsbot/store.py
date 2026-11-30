@@ -839,6 +839,29 @@ class Store:
             "first_seen": head["first_seen"] if head else None,
         }
 
+    def adopt_publisher_copy(self, item):
+        """Prefer the publisher's dated text to a pending community submission of its URL."""
+        canonical = canonical_url(item.get("url"))
+        if not canonical or not item.get("published"):
+            return
+        with self._lock, self.db:
+            row = self.db.execute(
+                "SELECT nid FROM items WHERE curl=? AND source_group='community' AND status='pending'",
+                (canonical,)).fetchone()
+            if not row:
+                return
+            nid = row["nid"]
+            updated = self.db.execute("""
+                UPDATE OR IGNORE items SET uid=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?
+                WHERE nid=? AND status='pending' AND source_group='community'
+            """, (item["uid"], item["source"], item.get("source_group"), item["title"],
+                  item["summary"], item["published"], json.dumps(item.get("extra") or {}), nid))
+            if updated.rowcount:
+                # A previously judged HN headline has different evidence; its
+                # verdict and repeat checks must not mask the publisher's copy.
+                for table in ("verdicts", "dedup_checks", "judge_failures", "repeat_failures"):
+                    self.db.execute("DELETE FROM " + table + " WHERE nid=?", (nid,))
+
     def record_sighting(self, item, source):
         canonical = canonical_url(item.get("url"))
         self.db.execute("""

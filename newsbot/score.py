@@ -59,25 +59,33 @@ EVENT_TERMS = {
         r"incident review|review group|cryptanalytic advance|breakthrough|standardiz|standardis|"
         r"breaks?|broken|broke|взлом|стандарт|создал|прорыв"),
     "mathematics": (
-        r"mathematic|conjecture|theorem|proof assistant|математ|гипотез|теорем",
+        r"mathematic|conjecture|hypothesis|theorem|proof assistant|математ|гипотез|теорем",
         r"decades.old|centur(?:y|ies)|long.standing|first (?:proof|formal)|disprov|"
         r"(?:prove[ds]?|solv\w*) .{0,35}(?:conjecture|open problem)|"
-        r"доказал|опроверг|решил.{0,25}задач|впервые"),
+        r"proof of (?:the |an? )?(?:extended )?riemann hypothesis|formaliz(?:ed|ation) in lean|"
+        r"доказал|доказательство гипотезы|опроверг|решил.{0,25}задач|впервые"),
     "security": (
-        r"supply.chain|data breach|compromis|ransomware|security incident|signing key|"
-        r"взлом|утечк|компрометац|кибератак",
+        r"supply.chain|breach|hackers? broke into|compromis|ransomware|security incident|signing key|"
+        r"взлом|утечк|компрометац|кибератак|хакер",
         r"million|customer data|customer records|confirm|disclos|revoke|stolen|incident report|"
-        r"миллион|пользовател|подтверд|отозва|пострадал"),
+        r"cloud.{0,32}platform|(?:зарази|похити)ли.{0,15}\d+|миллион|пользовател|подтверд|отозва|пострадал"),
 }
 _EVENT_PATTERNS = {name: (re.compile(subject, re.I), re.compile(event, re.I))
                    for name, (subject, event) in EVENT_TERMS.items()}
-_SPECULATION = re.compile(r"rumou?r|unconfirmed|speculat|no public evidence|reportedly|"
+_SPECULATION = re.compile(r"rumou?r|unconfirmed|speculation|speculate[ds]?|no public evidence|reportedly|"
                           r"слух|предполож|нет подтвержд|не подтвержд", re.I)
 _CIPHER_CLAIM = re.compile(r"(?:breaks?|broken|broke|crack(?:ed|s)?|взлом\w*)"
-                           r".{0,35}(?:encryption|RSA\b|AES\b|шифрован)", re.I)
+                           r".{0,35}(?:encryption|RSA\b|AES\b|шифрован)|"
+                           r"(?:encryption|RSA\b|AES\b|шифрован).{0,30}(?:been broken|cracked|взломан)", re.I)
+
+
+_PARODY = re.compile(r"\b(?:parody|satire|april fools?)\b|пароди|первоапрель|review group review group", re.I)
+_GUIDE = re.compile(r"^(?:how to |a guide to |a survey of |tutorial[: ]|как (?:защитить|взломать)|инструкция)", re.I)
 
 
 def event_topic(item):
+    if _GUIDE.search(item.get("title") or "") or _PARODY.search(item.get("title") or ""):
+        return None
     text = (item.get("title") or "") + " " + (item.get("summary") or "")[:800]
     return next((name for name, (subject, event) in _EVENT_PATTERNS.items()
                  if subject.search(text) and event.search(text)), None)

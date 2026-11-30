@@ -96,21 +96,27 @@ def uncertain_event(item):
     return bool(_SPECULATION.search(text) or _CIPHER_CLAIM.search(text))
 
 
-_MODEL_MAKER = re.compile(
-    r"\b(?:anthropic|openai|deepmind|google|meta|xai|deepseek|mistral|alibaba|"
-    r"claude|gpt|gemini|llama|grok|qwen)\b", re.I)
+_MODEL_MAKER = r"(?:anthropic|openai|deepmind|google|meta|xai|deepseek|mistral|alibaba)"
+_MODEL_FAMILY = r"(?:claude|gpt|gemini|llama|grok|qwen)"
 _CHANGE_VERB = (r"(?:delays?|delayed|pauses?|paused|postpones?|postponed|halts?|halted|"
                 r"resumes?|resumed|cancels?|cancelled|canceled|"
                 r"перен[её]с\w*|отложил\w*|приостановил\w*|возобновил\w*|отменил\w*)")
-_MODEL_NAME = r"(?:models?|claude|gpt|gemini|llama|grok|qwen|модел\w*)"
+_MODEL = rf"(?:models?|модел\w*(?:\s+{_MODEL_FAMILY})?|{_MODEL_FAMILY}(?:[- .]\d+(?:\.\d+)*)?)"
 _STAGE = r"(?:pre-?training|training|launch(?:es)?|releases?|rollout|(?:предобучени|обучени|релиз|выпуск|запуск)\w*)"
 _MODIFIERS = r"(?:(?:the|its|our|of|on|for|next(?:-generation)?|frontier|flagship|new|ai|нов\w*|сво\w*)\s+)*"
-_SCHEDULE_OBJECT = (rf"(?:{_MODIFIERS}{_STAGE}\s+{_MODIFIERS}{_MODEL_NAME}|"
-                    rf"{_MODIFIERS}{_MODEL_NAME}(?:[- .]\d+(?:\.\d+)*)?\s+{_STAGE})")
-_CHANGED_SCHEDULE = re.compile(rf"\b{_CHANGE_VERB}\s+{_SCHEDULE_OBJECT}\b|"
-                               rf"\b{_SCHEDULE_OBJECT}\s+(?:(?:is|was|has been)\s+)?{_CHANGE_VERB}\b", re.I)
+_SCHEDULE_OBJECT = rf"{_MODIFIERS}(?:{_STAGE}\s+{_MODIFIERS}{_MODEL}|{_MODEL}\s+{_STAGE})"
+# A following noun can change what was actually postponed ("model release notes").
+_OBJECT_END = (r"(?=$|[^\w\s]|\s+(?:by|until|to|for|after|over|as|following|amid|while|and|"
+               r"citing|again|indefinitely|from|because|на|до|после|из-за|ради|в|и)\b)")
+_ACTIVE_CHANGE = re.compile(
+    rf"\b{_MODEL_MAKER}\s+(?:(?:says|said|confirms|confirmed)\s+it\s+)?(?:has\s+)?"
+    rf"[\"“‘']?{_CHANGE_VERB}\s+{_SCHEDULE_OBJECT}\b{_OBJECT_END}", re.I)
+_PASSIVE_CHANGE = re.compile(
+    rf"\b(?:(?P<maker>{_MODEL_MAKER})(?:['’]s)?\s+)?(?P<object>{_SCHEDULE_OBJECT})\s+"
+    rf"(?:(?:is|was|has been)\s+)?{_CHANGE_VERB}\b{_OBJECT_END}", re.I)
+_NAMED_MODEL = re.compile(rf"\b{_MODEL_FAMILY}\b", re.I)
 _TENTATIVE_SCHEDULE = re.compile(
-    r"\?|\b(?:may|might|could|would|should|if|denies|denied|considering|not|never)\b|"
+    r"\?|\b(?:might|could|would|should|if|denies|denied|considering|not|never)\b|"
     r"\b(?:может|могут|якобы|если|не|опроверг\w*)\b", re.I)
 
 
@@ -121,10 +127,13 @@ def model_schedule_report(item):
     if item.get("source") in {"gnews_ai_en", "gnews_ai_ru"}:
         title, separator, publisher = title.rpartition(" - ")
         attributed = bool(separator and publisher.strip())
-    return (attributed
-            and not uncertain_event(item) and not _TENTATIVE_SCHEDULE.search(title)
-            and not _GUIDE.search(title) and not _PARODY.search(title)
-            and bool(_MODEL_MAKER.search(title) and _CHANGED_SCHEDULE.search(title)))
+    if (not attributed or uncertain_event(item) or _TENTATIVE_SCHEDULE.search(title)
+            or _GUIDE.search(title) or _PARODY.search(title)):
+        return False
+    if _ACTIVE_CHANGE.search(title):
+        return True
+    passive = _PASSIVE_CHANGE.search(title)
+    return bool(passive and (passive["maker"] or _NAMED_MODEL.search(passive["object"])))
 
 
 # --- what to suppress -------------------------------------------------------- #

@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from newsbot import llm, pipeline, score
-from test_editorial import CFG, FakeJudge, StoreCase, judged
+from test_editorial import CFG, FakeJudge, StoreCase, iso, judged
 
 REPORT = ('Dario Amodei says Anthropic "delayed the pretraining of our next model by at least '
           'six weeks" until January to "improve" model weight security and its alignment (Deborah Sophia/Reuters)')
@@ -58,6 +58,13 @@ class ModelSchedule(StoreCase):
             ("OpenAI postpones training of its next model", "media", True),
             ("Google перенесла релиз модели Gemini", "ru", True),
             ("Anthropic delays next-generation AI model training by six weeks, citing safety - Investing.com", "aggregator", True),
+            ("OpenAI delays GPT-7 release until May", "media", True),
+            ("GPT-7 release was delayed until May", "media", True),
+            ("Anthropic's next model launch is delayed until May", "media", True),
+            ("OpenAI delays model release notes", "media", False),
+            ("Google pauses model training course for cloud customers", "media", False),
+            ("Startup pauses model training after switching to Google Cloud", "media", False),
+            ("Model launch was delayed after switching to Google Cloud", "media", False),
             (REPORT, "community", False),
             ("Anthropic may delay release of next model", "media", False),
             ("OpenAI postpones training of its next model", "aggregator", False),
@@ -94,3 +101,27 @@ class ModelSchedule(StoreCase):
             self.assertEqual(transport.call_count, 2)
             picks = pipeline.select_due(self.store, sources, cfg, llm=editor)
             self.assertEqual([(breaking, row["nid"]) for _, breaking, row in picks], [(True, report)])
+
+    def test_official_schedule_announcement_upgrades_an_unsent_community_tip(self):
+        sources = [{"name": "hn_new", "type": "hn_front_page", "group": "community"},
+                   {"name": "openai_news", "type": "rss", "group": "ai_lab", "official": True}]
+        report = "OpenAI delays model release until May"
+        def fetch(source, **kwargs):
+            official = source.get("official")
+            return [{"uid": source["name"] + str(i), "url": "https://example.org/news/%d" % i,
+                     "title": report if official else ["A note about progress", "Conference invitation"][i], "published": iso(),
+                     "summary": "The company confirmed the delay." if official else ""} for i in range(2)], None, {}
+        cfg = dict(CFG, digest_mode=True, llm_fast_max_per_cycle=1, llm_delay_seconds=0)
+        with patch.object(pipeline, "fetch_source", side_effect=fetch):
+            pipeline.collect(self.store, sources[:1], cfg)
+            tip, delivered = self.store.pending()
+            self.send(delivered["nid"])
+            self.store.mark(tip["nid"], "rejected")
+            pipeline.set_verdict(self.store, tip["nid"], judged(2))
+            pipeline.collect(self.store, sources[1:], cfg)
+        judge = NewsEditor()
+        pipeline.rerank_pending(self.store, sources, cfg, judge, fast=True)
+        picks = pipeline.select_due(self.store, sources, cfg, llm=judge)
+        self.assertEqual([(urgent, row["nid"], row["source"]) for _, urgent, row in picks],
+                         [(True, tip["nid"], "openai_news")])
+        self.assertEqual(self.store.item(delivered["nid"])["source"], "hn_new")

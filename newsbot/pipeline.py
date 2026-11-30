@@ -540,7 +540,8 @@ def collect(store, sources, cfg, verbose=False):
             item["source"] = name
             item["source_group"] = source.get("group")
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
-                if source.get("type") == "rss" and source.get("editorial_fallback") and render.publisher_excerpt(item):
+                if source.get("type") == "rss" and (scoring.model_schedule_report(item) or
+                        source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
                     store.adopt_publisher_copy(item)
                 store.record_sighting(item, name)

@@ -76,7 +76,7 @@ _SPECULATION = re.compile(r"rumou?r|unconfirmed|speculation|speculate[ds]?|no pu
                           r"слух|предполож|нет подтвержд|не подтвержд", re.I)
 _CIPHER_CLAIM = re.compile(r"(?:breaks?|broken|broke|crack(?:ed|s)?|взлом\w*)"
                            r".{0,35}(?:encryption|RSA\b|AES\b|шифрован)|"
-                           r"(?:encryption|RSA\b|AES\b|шифрован).{0,30}(?:been broken|cracked|взломан)", re.I)
+                           r"(?:encryption|RSA\b|AES\b|шифрован).{0,30}(?:\bbroken\b|cracked|взломан)", re.I)
 
 
 _PARODY = re.compile(r"\b(?:parody|satire|april fools?)\b|пароди|первоапрель|review group review group", re.I)

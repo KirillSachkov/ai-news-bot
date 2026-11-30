@@ -56,7 +56,8 @@ class ScienceNews(StoreCase):
         self.assertEqual(sum(judge.judged.values()), 2)
 
     def test_rumor_cannot_break_even_with_high_score_corroboration_or_urgent_rule(self):
-        self.add("Rumor: AI broke modern encryption", verdict=judged(10))
+        for title in ("Rumor: AI broke modern encryption", "AES encryption is broken", "RSA was broken"):
+            self.add(title, verdict=judged(10))
         preferences.save(self.store, "Про encryption присылай сразу")
         cfg = dict(CFG, digest_mode=True)
         self.assertEqual(self.select(cfg), [])

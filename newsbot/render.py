@@ -65,12 +65,21 @@ def source_link(url):
 
 
 _SENTENCES = re.compile(r'(?<=[.!?])\s+(?=[А-ЯЁA-Z0-9«"])')
-_PRIVATE = re.compile(r"\bКирилл\w*|стоит открыть источник|зачем открыть|подробност\w* (?:можно прочитать |по ссылке|в источнике)|"
+_PRIVATE = re.compile(r"для Кирилла\b|Кирилл,|стоит открыть источник|зачем открыть|подробност\w* (?:можно прочитать |по ссылке|в источнике)|"
                       r"(?:детали|методология)\s*[-—–]?\s*в источнике|почему зайдёт|"
                       r"полезно (?:тем|как пример)|прямой сигнал|материал опубликован под названием|^(?:главное|что известно|черновик)\s*:|https?://", re.I)
-_QUALIFIED = re.compile(r"по версии|по данным|по словам|сообщ\w*|предполож|возможно|мог(?:ли|ла|ут)|"
-                        r"не подтвержд|нет подтвержд|слух|пока не|счита\w*|подозрева\w*", re.I)
-_RUSSIAN = re.compile(r"[А-Яа-яЁё]{2,}")
+_TENTATIVE = re.compile(r"по версии|предполож|вероятн|возможно|мог(?:ли|ла|ут|ло)|подозрева|"
+                        r"не подтвержд|нет подтвержд|не удалось подтверд|слух|нет доказательств", re.I)
+_CLAIM = re.compile(r"хакер|взлом|взламыв|атак|зарази|расшифр|доказал|доказан|организатор|"
+                    r"стоят за|стояли за|скомпрометир|причаст|похити|украл", re.I)
+_LANGUAGE_WORDS = re.compile(r"[A-Za-zА-Яа-яЁё]+")
+_GENERIC_HEADLINES = {"новый материал", "изменение продукта", "обновление статуса сервиса"}
+
+
+def russian_prose(text):
+    words = _LANGUAGE_WORDS.findall(text)
+    russian = [word for word in words if re.match(r"[А-Яа-яЁё]", word)]
+    return len(russian) >= 2 and len(russian) * 3 >= len(words)
 
 
 def complete_sentences(text):
@@ -88,45 +97,52 @@ def publisher_excerpt(item):
     return next((s for s in complete_sentences(raw) if s.rstrip(".") != title), "")
 
 
+def source_copy(item, uncertain):
+    title = " ".join((item.get("title") or "").split())
+    if (item.get("extra") or {}).get("price_change"):
+        return title, ["Цена указана в долларах США при помесячной оплате."]
+    sentences = complete_sentences(item.get("summary"))
+    excerpt = next((s for s in sentences if s.rstrip(".") != title.rstrip(".")
+                    and russian_prose(s) and len(s.split()) <= 25
+                    and (not uncertain or _TENTATIVE.search(s))), "")
+    if not excerpt:
+        return None
+    if uncertain and _CLAIM.search(title) and not _TENTATIVE.search(title):
+        # An outlet may confirm the incident while qualifying the actor.
+        neutral = re.sub(r"^[А-ЯЁ][а-яё-]+ские хакеры\b", "Хакеры", title)
+        if neutral == title or not re.search(r"за котор\w*,? предположительно,? сто", excerpt, re.I):
+            return None
+        title = neutral
+    return title, ["«" + excerpt.rstrip(".") + "»."]
+
+
 def article_copy(item, verdict=None):
     """A reusable headline and paragraphs, or no news post until there is copy."""
-    verdict = verdict or {}
-    title = " ".join((verdict.get("title_ru") or item.get("title") or "").split())
-    source_title = item.get("title") or ""
-    if not title or len(title) > 200 or _PRIVATE.search(title) or not _RUSSIAN.search(title):
-        return None
-    uncertain = uncertain_event(item) or bool(re.search(r"по версии|могли стоять", item.get("summary") or "", re.I))
-    edited = verdict.get("summary_ru") or ""
+    verdict = verdict if isinstance(verdict, dict) else {}
+    summary = verdict.get("summary_ru")
+    title = verdict.get("title_ru") or item.get("title")
+    uncertain = uncertain_event(item) or bool(_TENTATIVE.search(item.get("summary") or ""))
     paragraphs = []
-    for block in re.split(r"\n\s*\n", edited):
-        sentences = list(complete_sentences(block))
-        paragraph = " ".join(sentences)
-        if paragraph:
-            paragraphs.append(paragraph)
-    if not paragraphs:
-        if (item.get("extra") or {}).get("price_change"):
-            paragraphs = ["Цена указана в долларах США при помесячной оплате."]
-        else:
-            excerpt = publisher_excerpt(item)
-            if not _RUSSIAN.search(source_title) or not _RUSSIAN.search(excerpt) or len(excerpt.split()) > 25:
+    if isinstance(summary, str) and summary.strip() and isinstance(title, str):
+        title = " ".join(title.split())
+        for block in re.split(r"\n\s*\n", summary):
+            sentences = list(complete_sentences(block))
+            if any(not russian_prose(s) or
+                   (uncertain and _CLAIM.search(s) and not _TENTATIVE.search(s)) for s in sentences):
                 return None
-            title = " ".join(source_title.split())
-            if uncertain and not _QUALIFIED.search(title):
-                # When the outlet qualifies only the attackers’ identity, keep
-                # the event in the headline and its attribution in the quote.
-                neutral = re.sub(r"^[А-ЯЁ][а-яё-]+ские хакеры\b", "Хакеры", title)
-                attributed_identity = re.search(r"за котор\w*,? предположительно,? сто", excerpt, re.I)
-                if neutral != title and attributed_identity:
-                    title = neutral
-                else:
-                    title = "По версии издания, " + title[:1].lower() + title[1:]
-            paragraphs = ["«" + excerpt.rstrip(".") + "»."]
-    if (len(paragraphs) > 2 or len(title) > 200 or _PRIVATE.search(title)
-            or title.endswith(("…", "...")) or title.casefold() in {"новый материал", "изменение продукта", "обновление статуса сервиса"}
-            or any(len(p) > 700 or not _RUSSIAN.search(p) or p.strip('«». ').casefold() == title.strip(". ").casefold()
-                   for p in paragraphs)):
-        return None
-    if uncertain_event(item) and not _QUALIFIED.search(" ".join([title] + paragraphs)):
+            if sentences:
+                paragraphs.append(" ".join(sentences))
+        if uncertain and _CLAIM.search(title) and not _TENTATIVE.search(title):
+            return None
+    if not paragraphs:
+        fallback = source_copy(item, uncertain)
+        if not fallback:
+            return None
+        title, paragraphs = fallback
+    if (not russian_prose(title) or len(title) > 200 or _PRIVATE.search(title)
+            or title.endswith(("…", "...")) or title.casefold() in _GENERIC_HEADLINES
+            or len(paragraphs) > 2 or any(len(p) > 700 or p.strip('«». ').casefold() == title.strip(". ").casefold()
+                                         for p in paragraphs)):
         return None
     return title, paragraphs
 

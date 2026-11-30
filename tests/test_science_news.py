@@ -115,7 +115,7 @@ class ScienceNews(StoreCase):
         picks = pipeline.select_due(self.store,sources,cfg,llm=FakeJudge(),digest=True)
         self.assertEqual(len(picks), 2)
         chosen = next(row for _, _, row in picks if row["source"] == "cyberscoop")
-        self.assertIn("версии издания", render.item_card(chosen))
+        self.assertIn("пока не подтверждены", render.item_card(chosen))
 
     def test_hn_search_views_do_not_multiply_attention(self):
         sources = [{"name":name,"type":"hn_topic","group":"community"} for name in ("hn_proof","hn_hypothesis")]

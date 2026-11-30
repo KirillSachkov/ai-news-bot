@@ -99,7 +99,7 @@ class StoreCase(unittest.TestCase):
         nid = self.store.add_item(item)
         self.store.assign_story(nid, title, summary, source, group, window_minutes=360)
         if verdict is not None:
-            verdict = {"title_ru": "Выпуск " + title, "summary_ru": "Разработчики открыли доступ к новой версии.", **verdict}
+            verdict = {"title_ru": "Доступен новый выпуск " + title, "summary_ru": "Разработчики открыли доступ к новой версии.", **verdict}
             pipeline.set_verdict(self.store, nid, verdict)
         if status:
             self.store.mark(nid, status)
@@ -127,7 +127,7 @@ class JudgeGateTest(StoreCase):
 
     def test_on_format_item_is_selected(self):
         nid = self.add("Qwen releases Qwen3.9 27B with open weights",
-                       verdict=judged(8, "qwen releases qwen3.9 27b"))
+                       verdict=judged(8, "qwen releases qwen3.9 27b", title_ru="У Qwen3.9 открыли веса"))
         self.assertEqual(self.chosen_nids(), [nid])
 
     def test_verdict_from_an_older_profile_is_not_trusted(self):
@@ -367,7 +367,7 @@ class EditorTest(unittest.TestCase):
     def test_verdict_fields_are_forced_to_text(self):
         editor = DeepSeek(api_key="test", profile="x")
         editor._resolved = "test-model"
-        answer = {"score": "8", "verdict": "send", "rubric": ["tool"], "event": {"who": "acme"},
+        answer = {"score": "8", "verdict": "skip", "rubric": ["tool"], "event": {"who": "acme"},
                   "title_ru": None, "summary_ru": ["Главное:", "- пункт"]}
         editor._chat = lambda messages, json_mode=True: (json.dumps(answer), 10, 5)
         verdict = editor.judge({"uid": "x", "title": "t"}, use_cache=False)

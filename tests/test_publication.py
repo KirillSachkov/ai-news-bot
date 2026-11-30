@@ -34,3 +34,25 @@ class Posts(StoreCase):
                  "summary":"Компания изучает сбой. По версии издания, за атакой могли стоять хакеры из страны X.",
                  "url":"https://example.org/news"})
         self.assertNotIn("<b>Хакеры из страны X атаковали сервис", card)
+
+    def test_uncertain_source_cannot_be_made_definite_by_model_or_legacy_copy(self):
+        row = {"title":"Rumor: RSA encryption has been broken", "summary":"Attribution is unconfirmed.",
+               "url":"https://example.org/research"}
+        self.assertFalse(render.item_card(row, {"title_ru":"Шифрование RSA взломано",
+                             "summary_ru":"Компания сообщает, что отчёт опубликуют завтра."}))
+
+    def test_mixed_language_or_malformed_cached_copy_cannot_break_the_next_article(self):
+        row = {"title":"New release для Mac", "url":"https://example.org/launch"}
+        for summary in (["ab"], "This framework now supports integration with модели."):
+            self.assertFalse(render.item_card(row, {"title_ru":"Вышло новое приложение", "summary_ru":summary}))
+
+    def test_invalid_answer_is_retried_instead_of_cached(self):
+        from newsbot.llm import DeepSeek, LLMError
+        from unittest.mock import patch
+        editor = DeepSeek(api_key="test", store=self.store, profile="пост")
+        editor._resolved = "test"
+        item = {"uid":"article:test", "title":"Announcement"}
+        with patch.object(editor, "_chat", return_value=('{"score":8,"verdict":"send"}',10,4)):
+            with self.assertRaisesRegex(LLMError, "incomplete publication copy"):
+                editor.judge(item)
+        self.assertIsNone(editor.cached(editor.profile_tag + "|article:test"))

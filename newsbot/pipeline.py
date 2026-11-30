@@ -60,7 +60,8 @@ def get_verdict(store, nid):
     if not row or not row["verdict"]:
         return None
     try:
-        return json.loads(row["verdict"])
+        value = json.loads(row["verdict"])
+        return value if isinstance(value, dict) else None
     except ValueError:
         return None
 
@@ -325,7 +326,7 @@ def check_repeats(store, sources, cfg, llm, limit=None):
                 or row["source"] in references or too_old_to_send(row, cfg)):
             continue
         verdict = get_verdict(store, row["nid"])
-        if needs_judgement(verdict, llm) or repeat_state(store, row["nid"], last_id):
+        if needs_judgement(verdict, llm) or not render.article_copy(row, verdict) or repeat_state(store, row["nid"], last_id):
             continue
         stats = story_view(store, row.get("story_id"), references)
         if stats["sent_nid"]:

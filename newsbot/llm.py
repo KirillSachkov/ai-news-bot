@@ -120,6 +120,7 @@ def configured_editor(store, profile, cfg):
     editor.provider = provider
     editor.daily_calls = int(cfg.get("editor_daily_calls", 60))
     editor.pacing_burst = max(1, int(cfg.get("editor_pacing_burst", 5)))
+    editor.schedule_reserve = min(max(0, int(cfg.get("editor_schedule_reserve", 0))), max(0, editor.daily_calls - 1))
     editor.monthly_tokens = int(cfg.get("editor_monthly_tokens", 4000000))
     editor._resolved = editor.model
     return editor
@@ -197,7 +198,7 @@ class DeepSeek:
             (request INTEGER PRIMARY KEY, cost_rub REAL NOT NULL)""")
         self.store.db.commit()
 
-    def reserve_request(self, messages):
+    def reserve_request(self, messages, schedule_priority=False):
         # A UTF-8 byte per token bounds ordinary tokenization from above.
         # Keep the reservation for timeouts and crashes: billing is then unknown.
         reserve = len(json.dumps(messages, ensure_ascii=False).encode()) + self.max_tokens + 128
@@ -205,6 +206,10 @@ class DeepSeek:
         day = now.date().isoformat()
         elapsed_minutes = now.hour * 60 + now.minute
         available = min(self.daily_calls, self.pacing_burst + self.daily_calls * elapsed_minutes // 1440)
+        if schedule_priority:
+            available = min(self.daily_calls, available + self.schedule_reserve)
+        else:
+            available = min(available, self.daily_calls - self.schedule_reserve)
         with self.store.db:
             cursor = self.store.db.execute("""
                 INSERT INTO editor_requests(day,tokens)
@@ -296,7 +301,7 @@ class DeepSeek:
         return [m.get("id") for m in data.get("data", []) if m.get("id")]
 
     # ------------------------------------------------------------------- chat
-    def _chat(self, messages, json_mode=True):
+    def _chat(self, messages, json_mode=True, schedule_priority=False):
         import urllib.error
         import urllib.request
 
@@ -323,7 +328,7 @@ class DeepSeek:
             })
         last_error = None
         for attempt in range(3):
-            reservation = self.reserve_request(messages) if self.provider == "aitunnel" else None
+            reservation = self.reserve_request(messages, schedule_priority) if self.provider == "aitunnel" else None
             try:
                 with urllib.request.urlopen(request, timeout=remaining_timeout(self.timeout)) as response:
                     body = json.loads(read_body(response, self.timeout).decode("utf-8", "replace"))
@@ -407,7 +412,7 @@ class DeepSeek:
         content, tokens_in, tokens_out = self._chat([
             {"role": "system", "content": self.system_prompt()},
             {"role": "user", "content": prompt},
-        ])
+        ], schedule_priority=item.get("_schedule_priority", False))
         verdict = _loads_loose(content)
         if not isinstance(verdict, dict):
             raise LLMError("model returned unparseable JSON: %r" % content[:160])
@@ -442,7 +447,7 @@ class DeepSeek:
         content, tokens_in, tokens_out = self._chat([
             {"role": "system", "content": SAME_STORY_PROMPT},
             {"role": "user", "content": prompt},
-        ])
+        ], schedule_priority=item.get("_schedule_priority", False))
         data = _loads_loose(content)
         if not isinstance(data, dict) or "duplicate_of" not in data:
             raise LLMError("model returned invalid repeat check JSON")

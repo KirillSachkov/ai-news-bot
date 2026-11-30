@@ -369,7 +369,7 @@ class EditorTest(unittest.TestCase):
         editor._resolved = "test-model"
         answer = {"score": "8", "verdict": "skip", "rubric": ["tool"], "event": {"who": "acme"},
                   "title_ru": None, "summary_ru": ["Главное:", "- пункт"]}
-        editor._chat = lambda messages, json_mode=True: (json.dumps(answer), 10, 5)
+        editor._chat = lambda messages, **kwargs: (json.dumps(answer), 10, 5)
         verdict = editor.judge({"uid": "x", "title": "t"}, use_cache=False)
         self.assertEqual(verdict["score"], 8.0)
         self.assertEqual(verdict["rubric"], "other")
@@ -385,7 +385,7 @@ class EditorTest(unittest.TestCase):
         editor._resolved = "test-model"
         seen = {}
 
-        def fake_chat(messages, json_mode=True):
+        def fake_chat(messages, **kwargs):
             seen["messages"] = messages
             return ('{"score": 3, "verdict": "skip"}', 10, 5)
 
@@ -402,11 +402,11 @@ class EditorTest(unittest.TestCase):
     def test_same_story_maps_the_answer_to_a_recent_index(self):
         editor = DeepSeek(api_key="test", profile="x")
         recent = [{"title": "A"}, {"title": "B"}, {"title": "C"}]
-        editor._chat = lambda messages, json_mode=True: ('{"duplicate_of": 2}', 10, 5)
+        editor._chat = lambda messages, **kwargs: ('{"duplicate_of": 2}', 10, 5)
         self.assertEqual(editor.same_story({"title": "B again"}, {}, recent), 1)
-        editor._chat = lambda messages, json_mode=True: ('{"duplicate_of": null}', 10, 5)
+        editor._chat = lambda messages, **kwargs: ('{"duplicate_of": null}', 10, 5)
         self.assertIsNone(editor.same_story({"title": "D"}, {}, recent))
-        editor._chat = lambda messages, json_mode=True: ('{"duplicate_of": 9}', 10, 5)
+        editor._chat = lambda messages, **kwargs: ('{"duplicate_of": 9}', 10, 5)
         with self.assertRaises(LLMError):
             editor.same_story({"title": "D"}, {}, recent)
 

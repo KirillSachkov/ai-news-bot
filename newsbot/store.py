@@ -413,7 +413,7 @@ class Store:
         """
         if order == "fresh":
             sql = ("SELECT * FROM items WHERE status='pending' "
-                   "ORDER BY COALESCE(json_extract(extra, '$.freshness_at'),discovered) DESC LIMIT ?")
+                   "ORDER BY COALESCE(json_extract(extra, '$.freshness_at'),discovered) DESC, nid DESC LIMIT ?")
         else:
             sql = ("SELECT * FROM items WHERE status='pending' "
                    "ORDER BY score DESC, discovered DESC LIMIT ?")

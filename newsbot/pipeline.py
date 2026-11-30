@@ -298,7 +298,27 @@ def save_repeat_state(store, nid, last_send_id, duplicate_of):
     store.db.commit()
 
 
-def check_repeats(store, sources, cfg, llm, limit=None):
+def schedule_priority(row, cfg, user_rules):
+    from .preferences import priority
+    if not scoring.model_schedule_report(row) or priority(user_rules, row) in ("less", "digest"):
+        return False
+    age = item_age_hours(row)
+    return (age is not None and -float(cfg.get("future_tolerance_minutes", 15))/60 <= age
+            <= float(cfg.get("max_age_hours", 6)) and
+            (row.get("extra") or {}).get("freshness_basis") not in ("discovery", "interest_growth"))
+
+
+def delivery_candidates(store, cfg):
+    limit = int(cfg.get("pending_scan_limit", 300))
+    ranked = store.pending(limit=limit)
+    if len(ranked) == limit:
+        ranked_ids = {row["nid"] for row in ranked}
+        ranked.extend(row for row in store.pending(limit=limit, order="fresh")
+                      if row["nid"] not in ranked_ids and scoring.model_schedule_report(row))
+    return ranked
+
+
+def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
     """Ask the editor about repeats for the items that could go out next.
 
     Runs in the collection thread: it is a network call that can take minutes
@@ -315,11 +335,13 @@ def check_repeats(store, sources, cfg, llm, limit=None):
     last_id = store.last_send_id()
     min_score = float(cfg.get("min_score", 7.0))
 
+    from .preferences import rules
+    user_rules = rules(store)
     candidates = []
     attempts = {r["nid"]: dict(r) for r in store.db.execute(
         "SELECT nid,failures,ts FROM repeat_failures WHERE last_send_id=?", (last_id,))}
     max_failures = int(cfg.get("llm_item_max_failures", 2))
-    for row in store.pending(limit=int(cfg.get("pending_scan_limit", 300))):
+    for row in delivery_candidates(store, cfg):
         if attempts.get(row["nid"], {}).get("failures", 0) >= max_failures:
             continue
         if ((row.get("extra") or {}).get("price_change") or restricted(row, cfg)
@@ -333,11 +355,13 @@ def check_repeats(store, sources, cfg, llm, limit=None):
             continue
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
         if value >= min_score and not matches_recent(row, verdict, recent):
-            candidates.append((value, row, verdict))
+            row["_schedule_priority"] = verdict.get("verdict") == "send" and schedule_priority(row, cfg, user_rules)
+            if not priority_only or row["_schedule_priority"]:
+                candidates.append((value, row, verdict))
     # Try unseen candidates first, then the oldest failed attempt. Network
     # failures stay unknown without monopolizing every subsequent cycle.
     candidates.sort(key=lambda entry: (
-        attempts.get(entry[1]["nid"], {}).get("ts", ""), -entry[0]))
+        not entry[1]["_schedule_priority"], attempts.get(entry[1]["nid"], {}).get("ts", ""), -entry[0]))
 
     calls = 0
     started = time.monotonic()
@@ -634,7 +658,13 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
              practical[:int(cfg.get("practical_llm_slots", 3))], general]
     turn = int(store.kv_get("editor_shortlist_turn", "0")) % len(lanes)
     ordered = []
-    ids = set()
+    for row in eligible:
+        if schedule_priority(row, cfg, user_rules) and not story_view(store, row.get("story_id"), references)["sent_nid"]:
+            row["_schedule_priority"] = True
+            ordered.append(row)
+            break
+    schedule_waiting = bool(ordered)
+    ids = {row["nid"] for row in ordered}
     while any(lanes):
         for lane in lanes[turn:] + lanes[:turn]:
             while lane and lane[0]["nid"] in ids:
@@ -652,7 +682,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
         repeat_calls = 0
         if (cfg.get("editor_pacing_burst") and int(cfg.get("llm_repeat_checks_per_cycle", 6)) > 0
                 and recent_sent(store, cfg)):
-            repeat_calls = check_repeats(store, sources, cfg, llm, limit=1)
+            repeat_calls = check_repeats(store, sources, cfg, llm, limit=1, priority_only=schedule_waiting)
         for row in ordered:
             if llm_used >= max_llm:
                 break
@@ -695,6 +725,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                     store.kv_set("editor_shortlist_turn", str(turn))
             if verdict:
                 judged += 1
+            if row.get("_schedule_priority") and verdict and verdict.get("verdict") == "send":
+                break  # Leave time and a reserved request for the repeat check.
             time.sleep(float(cfg.get("llm_delay_seconds", 0.3)))
         remaining = float(cfg.get("llm_cycle_budget_seconds", 35))-(time.monotonic()-started)
         repeat_cfg = dict(cfg, llm_cycle_budget_seconds=max(0, remaining))
@@ -865,7 +897,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
     recent = recent_sent(store, cfg)
     last_id = store.last_send_id()
 
-    pending = store.pending(limit=int(cfg.get("pending_scan_limit", 300)))
+    pending = delivery_candidates(store, cfg)
     reasons = {"normal_budget": normal_budget, "breaking_budget": breaking_budget,
                "waiting_editor": 0, "below_threshold": 0, "waiting_repeat": 0,
                "candidates": 0, "gap_minutes": round(gap/60, 1)}
@@ -941,6 +973,8 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
                 continue
         age = item_age_hours(row)
         breaking = is_breaking_now(value, base, row, cfg, weights, stats, age, verdict)
+        if verdict and not unseen and verdict.get("verdict") == "send" and schedule_priority(row, cfg, user_rules):
+            breaking = True
         if (template or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True
         headline_tip = (row.get("source_group") == "community" and not row.get("summary")

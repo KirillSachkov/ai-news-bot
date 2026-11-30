@@ -110,6 +110,30 @@ class LiveDelivery(StoreCase):
                 bot._once_built(Namespace(dry_run=False, no_fetch=True), [], runner.cfg, self.store, runner.tg, None)
         self.assertTrue(self.store.kv_get("digest_inflight"))
 
+    def test_once_preview_reports_reserved_and_uncertain_card_before_new_candidates(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        import bot
+        from test_editorial import FakeEditor
+
+        runner = self.runner()
+        reserved = self.add("Reserved processing update", verdict=judged(8))
+        self.add("Unrelated urgent report", verdict=judged(10))
+        self.store.reserve_digest([self.store.item(reserved)], kind="news")
+        args = Namespace(dry_run=True, offline=True, no_fetch=True, top=0)
+        for expected in ("reserved news", "awaiting delivery confirmation"):
+            with redirect_stdout(io.StringIO()) as out:
+                bot._once_built(args, [], runner.cfg, self.store, runner.tg, FakeEditor())
+            prediction = out.getvalue().split("RIGHT NOW")[-1]
+            self.assertIn(expected, prediction)
+            self.assertIn(str(reserved), prediction)
+            self.assertNotIn("Unrelated urgent report", prediction)
+            if expected == "reserved news":
+                self.assertFalse(self.store.kv_get("digest_inflight"))
+                self.assertIsNotNone(self.store.claim_digest_card(live_cfg=runner.cfg))
+        self.assertTrue(self.store.kv_get("digest_inflight"))
+        self.assertEqual(runner.tg.messages, [])
+
     def test_concurrent_send_spends_breaking_claim_before_transport(self):
         runner = self.runner()
         runner.cfg["breaking_max_per_day"] = 1

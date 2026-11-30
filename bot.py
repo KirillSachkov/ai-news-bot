@@ -190,6 +190,27 @@ def cmd_once(args):
         store.close()
 
 
+def reserved_delivery_preview(store, cfg):
+    """Describe the reserved queue without claiming cards or resolving links."""
+    inflight = store.kv_get("digest_inflight")
+    if inflight:
+        ids = ", ".join(str(nid) for nid in json.loads(inflight)["ids"])
+        return "awaiting delivery confirmation for %s (/delivery received or /delivery retry)" % ids
+    raw = store.kv_get("digest_queue")
+    if not raw:
+        return None
+    batch = json.loads(raw)
+    kind = batch.get("kind", "digest")
+    if not store.delivery_slot_available(kind, cfg):
+        return "reserved %s queue would return to pending (delivery limit or interval)" % kind
+    for nid in batch["ids"]:
+        row = store.item(nid)
+        if (row and not pipeline.too_old_to_send(row, cfg)
+                and render.item_card(row, pipeline.get_verdict(store, nid), breaking=kind == "breaking")):
+            return "next reserved %s card %s: %s" % (kind, nid, row["title"][:80])
+    return "reserved queue has no fresh, renderable card"
+
+
 def _once_built(args, sources, cfg, store, tg, llm):
     offline = getattr(args, "offline", False)
     if offline and not args.dry_run:
@@ -249,11 +270,19 @@ def _once_built(args, sources, cfg, store, tg, llm):
             print("        %s" % (row.get("url") or ""))
         print("\n(candidates above)")
         print("\n=== would be sent RIGHT NOW (budget + dedupe applied, nothing marked) ===")
-        selection = []
-        if not runner.is_paused() and (not cfg.get("ordinary_interval_seconds") or
-                (store.kv_get("bootstrap_done") and not store.kv_get("digest_inflight"))):
-            selection = pipeline.select_due(store, sources, cfg, force=False, dry=True,
-                                            llm=preview_editor, ordinary=runner.ordinary_due())
+        if runner.is_paused():
+            print("  (delivery paused)")
+            return 0
+        if cfg.get("ordinary_interval_seconds"):
+            if not store.kv_get("bootstrap_done"):
+                print("  (waiting for first sweep)")
+                return 0
+            reserved = reserved_delivery_preview(store, cfg)
+            if reserved:
+                print("  " + reserved)
+                return 0
+        selection = pipeline.select_due(store, sources, cfg, force=False, dry=True,
+                                        llm=preview_editor, ordinary=runner.ordinary_due())
         if not selection:
             print("  (nothing above the threshold right now)")
         for value, breaking, row in selection:

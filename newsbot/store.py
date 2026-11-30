@@ -463,7 +463,7 @@ class Store:
                             (json.dumps({"ids": nids, "day": day, "silent": False, "kind": kind}),))
         return True
 
-    def _delivery_slot_available(self, kind, cfg):
+    def delivery_slot_available(self, kind, cfg):
         """Recheck the rolling quotas in the transaction claiming the Telegram send."""
         breaking = kind == "breaking"
         kinds = ("breaking", "breaking") if breaking else ("news", "digest")
@@ -488,7 +488,7 @@ class Store:
                 return None
             batch = json.loads(raw)
             kind = batch.get("kind", "digest")
-            if live_cfg and not self._delivery_slot_available(kind, live_cfg):
+            if live_cfg and not self.delivery_slot_available(kind, live_cfg):
                 self.db.executemany("UPDATE items SET status='pending' WHERE nid=? AND status='digest_sending'",
                                     [(nid,) for nid in batch["ids"]])
                 self.db.execute("DELETE FROM kv WHERE k='digest_queue'")

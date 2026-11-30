@@ -186,20 +186,29 @@ class Runner:
         if not self.chat_id or self.is_paused():
             return 0
         if not self.store.kv_get("digest_queue"):
+            last_send_id = self.store.last_send_id()
             chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True)
-            if not self.store.reserve_digest([row for _, _, row in chosen], day):
+            if not self.store.reserve_digest([row for _, _, row in chosen], day, last_send_id=last_send_id):
                 return 0
+        return self.send_reserved()
+
+    def send_reserved(self):
         from .telegram import InvalidCard, RejectedMessage
+        import json
+        live = bool(self.cfg.get("ordinary_interval_seconds"))
         sent = 0
         while True:
-            claim = self.store.claim_digest_card()
+            claim = self.store.claim_digest_card(live_cfg=self.cfg if live else None)
             if claim is None:
                 return sent
             row, silent = claim
             if pipeline.too_old_to_send(row, self.cfg):
                 self.store.finish_digest(False, discard="stale")
                 continue
-            text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]))
+            kind = json.loads(self.store.kv_get("digest_inflight")).get("kind", "digest")
+            if kind != "digest":
+                row = pipeline.resolve_article_link(self.store, row, self.verbose)
+            text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
             if not text:
                 self.store.finish_digest(False, discard="pending")
                 continue
@@ -217,7 +226,7 @@ class Runner:
             sent += 1
 
     def scheduled_digest(self):
-        if not self.cfg.get("digest_mode") or self.is_paused() or not self.store.kv_get("bootstrap_done"):
+        if self.cfg.get("ordinary_interval_seconds") or not self.cfg.get("digest_mode") or self.is_paused() or not self.store.kv_get("bootstrap_done"):
             return
         now = datetime.now(timezone(timedelta(hours=3)))
         day = now.date().isoformat()
@@ -225,10 +234,33 @@ class Runner:
                 and self.store.kv_get("last_digest_day") != day):
             self.send_digest(day)
 
+    def ordinary_due(self):
+        return (not self.cfg.get("ordinary_interval_seconds") or
+                time.time() >= float(self.store.kv_get("next_ordinary_check", "0")))
+
     def maybe_deliver(self, force=False):
         if not self.chat_id:
             return 0
-        if self.is_paused() and not force:
+        if self.is_paused() and (not force or self.cfg.get("ordinary_interval_seconds")):
+            return 0
+        interval = self.cfg.get("ordinary_interval_seconds")
+        if interval:
+            if not self.store.kv_get("bootstrap_done"):
+                return 0
+            if self.store.kv_get("digest_queue"):
+                return self.send_reserved()
+            if self.store.kv_get("digest_inflight"):
+                return 0
+            due = self.ordinary_due()
+            if due:
+                self.store.kv_set("next_ordinary_check", time.time() + interval)
+            last_send_id = self.store.last_send_id()
+            chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, ordinary=due)
+            if not chosen:
+                return 0
+            _, breaking, row = chosen[0]
+            if self.store.reserve_digest([row], kind="breaking" if breaking else "news", last_send_id=last_send_id):
+                return self.send_reserved()
             return 0
         chosen = pipeline.select_due(self.store, self.sources, self.cfg, force=force,
                                      llm=self.llm)
@@ -292,6 +324,9 @@ class Runner:
                 text += ("\nAITUNNEL · %s · %s · сегодня %s/%s попыток, учтено %.3f ₽" % (
                     render.esc(self.llm.model), "включён" if self.llm.enabled else "без ключа",
                     usage["attempts"], self.llm.daily_calls, usage["cost_rub"]))
+                if usage["month_limit_rub"] is not None:
+                    text += ("\nЗа месяц UTC учтено %.3f ₽, в резерве %.3f ₽, лимит %s ₽." %
+                             (usage["month_cost_rub"], usage["month_reserved_rub"], usage["month_limit_rub"]))
             self.tg.send_message(chat_id, text)
         elif command in ("/follow", "/unfollow", "/sourceon", "/sourceoff"):
             message = preferences.update_sources(self.store, self.base_sources, command, text.partition(" ")[2].strip())
@@ -339,6 +374,8 @@ class Runner:
         elif command == "/settings":
             import json
             limits = {"digest_hour_msk":(0,23), "digest_items":(1,10), "breaking_max_per_day":(0,10)}
+            if self.cfg.get("ordinary_interval_seconds"):
+                del limits["digest_hour_msk"]
             args = text.split()[1:]
             saved = json.loads(self.store.kv_get("delivery_settings", "{}"))
             if len(args) == 2 and args[0] in limits and args[1].isascii() and args[1].isdigit():

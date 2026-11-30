@@ -442,12 +442,14 @@ class Store:
                 self.db.execute("UPDATE items SET status=? WHERE nid=?", (status, nid))
             self.db.commit()
 
-    def reserve_digest(self, rows, day=None):
+    def reserve_digest(self, rows, day=None, kind="digest", last_send_id=None):
         nids = [row["nid"] for row in rows]
         if not nids:
             return False
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if last_send_id is not None and last_send_id != self.last_send_id():
+                return False  # Repeat checks apply to the previous delivery history.
             if self.kv_get("digest_inflight") or self.kv_get("digest_queue") or (
                     day and self.kv_get("last_digest_day") == day):
                 return False
@@ -458,10 +460,26 @@ class Store:
                 return False
             self.db.execute("UPDATE items SET status='digest_sending' WHERE nid IN (" + ids + ")", nids)
             self.db.execute("INSERT OR REPLACE INTO kv VALUES ('digest_queue',?)",
-                            (json.dumps({"ids": nids, "day": day, "silent": False}),))
+                            (json.dumps({"ids": nids, "day": day, "silent": False, "kind": kind}),))
         return True
 
-    def claim_digest_card(self):
+    def delivery_slot_available(self, kind, cfg):
+        """Recheck the rolling quotas in the transaction claiming the Telegram send."""
+        breaking = kind == "breaking"
+        kinds = ("breaking", "breaking") if breaking else ("news", "digest")
+        day, hour, gap = self.db.execute("""
+            SELECT count(*), count(CASE WHEN julianday(ts)>julianday('now')-1.0/24 THEN 1 END),
+                   (julianday('now')-julianday(max(ts)))*1440
+            FROM sends WHERE kind IN (?,?) AND julianday(ts)>julianday('now')-1""", kinds).fetchone()
+        prefix = "breaking_" if breaking else ""
+        if day >= int(cfg.get(prefix + "max_per_day", 3 if breaking else 8)):
+            return False
+        if kind == "digest":
+            return True  # A manually requested batch shares the daily limit.
+        return (hour < int(cfg.get(prefix + "max_per_hour", 2 if breaking else 1))
+                and (gap is None or gap >= float(cfg.get(prefix + "min_gap_minutes", 10))))
+
+    def claim_digest_card(self, live_cfg=None):
         """Claim exactly one Telegram send. An ambiguous send stays inflight."""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -469,9 +487,15 @@ class Store:
             if not raw or self.kv_get("digest_inflight"):
                 return None
             batch = json.loads(raw)
+            kind = batch.get("kind", "digest")
+            if live_cfg and not self.delivery_slot_available(kind, live_cfg):
+                self.db.executemany("UPDATE items SET status='pending' WHERE nid=? AND status='digest_sending'",
+                                    [(nid,) for nid in batch["ids"]])
+                self.db.execute("DELETE FROM kv WHERE k='digest_queue'")
+                return None
             nid = batch["ids"][0]
             self.db.execute("INSERT INTO kv VALUES ('digest_inflight',?)",
-                            (json.dumps({"ids": [nid], "day": batch["day"]}),))
+                            (json.dumps({"ids": [nid], "day": batch["day"], "kind": kind}),))
             return self.item(nid), batch["silent"]
 
     def finish_digest(self, delivered, discard=None):
@@ -485,6 +509,9 @@ class Store:
             # without a queue. Keep its all-or-nothing confirmation semantics.
             raw_queue = self.kv_get("digest_queue")
             batch = json.loads(raw_queue) if raw_queue else None
+            kind = attempt.get("kind", "digest")
+            if kind != "digest" and not delivered and not discard:
+                discard = "pending"  # Re-evaluate the live card on the next selection.
             stamp = utc_now()
             for nid in attempt["ids"]:
                 if not delivered:
@@ -493,7 +520,7 @@ class Store:
                                         (discard or "pending", nid))
                     continue
                 self.db.execute("UPDATE items SET status='sent',sent_at=? WHERE nid=?", (stamp,nid))
-                self.db.execute("INSERT INTO sends(ts,nid,kind) VALUES (?,?,'digest')",(stamp,nid))
+                self.db.execute("INSERT INTO sends(ts,nid,kind) VALUES (?,?,?)",(stamp,nid,kind))
                 self.db.execute("UPDATE stories SET sent_nid=?,sent_at=? WHERE story_id="
                                 "(SELECT story_id FROM items WHERE nid=?) AND sent_nid IS NULL",(nid,stamp,nid))
             if batch and (delivered or discard):

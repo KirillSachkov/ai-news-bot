@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -112,8 +113,11 @@ def configured_editor(store, profile, cfg):
     provider = os.getenv("LLM_PROVIDER") or ("aitunnel" if os.getenv("AITUNNEL_API_KEY") else "deepseek")
     if provider not in {"aitunnel", "deepseek"}:
         raise ValueError("LLM_PROVIDER must be aitunnel or deepseek")
+    monthly_rub = cfg.get("editor_monthly_rub")
     if provider == "deepseek":
-        return DeepSeek(store=store, profile=profile)
+        editor = DeepSeek(store=store, profile=profile)
+        editor.monthly_rub = monthly_rub
+        return editor
     editor = DeepSeek(api_key=os.getenv("AITUNNEL_API_KEY", ""), store=store, profile=profile,
                       base_url=os.getenv("AITUNNEL_BASE_URL") or "https://api.aitunnel.ru/v1",
                       model=os.getenv("AITUNNEL_MODEL") or "deepseek-v4.1-flash", max_tokens=650)
@@ -121,6 +125,7 @@ def configured_editor(store, profile, cfg):
     editor.daily_calls = int(cfg.get("editor_daily_calls", 60))
     editor.pacing_burst = max(1, int(cfg.get("editor_pacing_burst", 5)))
     editor.schedule_reserve = min(max(0, int(cfg.get("editor_schedule_reserve", 0))), max(0, editor.daily_calls - 1))
+    editor.monthly_rub = monthly_rub
     editor.monthly_tokens = int(cfg.get("editor_monthly_tokens", 4000000))
     editor._resolved = editor.model
     return editor
@@ -134,6 +139,7 @@ class DeepSeek:
     def __init__(self, api_key=None, base_url=None, model=None, timeout=45,
                  max_tokens=900, thinking=False, store=None, profile=None):
         self.provider = "deepseek"
+        self.monthly_rub = None
         self.api_key = (os.environ.get("DEEPSEEK_API_KEY") or "") if api_key is None else api_key
         self.base_url = (base_url or os.environ.get("DEEPSEEK_BASE_URL")
                          or DEFAULT_BASE_URL).rstrip("/")
@@ -196,12 +202,28 @@ class DeepSeek:
         self.store.db.execute("CREATE INDEX IF NOT EXISTS editor_requests_day ON editor_requests(day)")
         self.store.db.execute("""CREATE TABLE IF NOT EXISTS editor_charges
             (request INTEGER PRIMARY KEY, cost_rub REAL NOT NULL)""")
+        self.store.db.execute("""CREATE TABLE IF NOT EXISTS editor_holds
+            (request INTEGER PRIMARY KEY, microrub INTEGER NOT NULL)""")
+        # Older requests recorded total tokens only. Unknown costs keep the
+        # highest tariff for all those tokens until a provider charge is known.
+        self.store.db.execute("""CREATE VIEW IF NOT EXISTS editor_ledger AS
+            SELECT day, CASE WHEN cost_rub>0 AND cost_rub<1e30 THEN cost_rub ELSE 0 END AS billed,
+                   CASE WHEN cost_rub>0 AND cost_rub<1e30 THEN 0
+                        ELSE coalesce(microrub, tokens * 360) END AS held
+            FROM editor_requests r LEFT JOIN editor_charges c ON c.request=r.id
+                                   LEFT JOIN editor_holds h ON h.request=r.id""")
         self.store.db.commit()
 
     def reserve_request(self, messages, schedule_priority=False):
         # A UTF-8 byte per token bounds ordinary tokenization from above.
         # Keep the reservation for timeouts and crashes: billing is then unknown.
-        reserve = len(json.dumps(messages, ensure_ascii=False).encode()) + self.max_tokens + 128
+        prompt_bound = len(json.dumps(messages, ensure_ascii=False).encode()) + 128 + 16 * len(messages)
+        reserve = prompt_bound + self.max_tokens
+        # Maximum published AITUNNEL route prices, in microrubles per token.
+        if self.monthly_rub is not None and (self.model != "deepseek-v4.1-flash"
+                or self.base_url != "https://api.aitunnel.ru/v1"):
+            raise LLMError("no verified ruble tariff for model " + self.model)
+        hold = prompt_bound * 90 + self.max_tokens * 360
         now = _now()
         day = now.date().isoformat()
         elapsed_minutes = now.hour * 60 + now.minute
@@ -210,15 +232,28 @@ class DeepSeek:
             available = min(self.daily_calls, available + self.schedule_reserve)
         else:
             available = min(available, self.daily_calls - self.schedule_reserve)
+        month = day[:7] + "-01"
         with self.store.db:
+            self.store.db.execute("BEGIN IMMEDIATE")
+            if self.monthly_rub is not None:
+                balances = self.month_costs(month)
+                if balances["month_cost_rub"] + (balances["month_reserved_rub"] + hold / 1e6) > self.monthly_rub:
+                    raise LLMError("editor budget exhausted")
             cursor = self.store.db.execute("""
                 INSERT INTO editor_requests(day,tokens)
                 SELECT ?,? WHERE (SELECT count(*) FROM editor_requests WHERE day=?) < ?
-                AND (SELECT coalesce(sum(tokens),0) FROM editor_requests WHERE day>=?) + ? <= ?
-            """, (day, reserve, day, available, day[:7] + "-01", reserve, self.monthly_tokens))
-        if not cursor.rowcount:
-            raise LLMError("editor budget exhausted")
-        return cursor.lastrowid
+                AND (SELECT coalesce(sum(tokens),0) FROM editor_requests WHERE day>=? AND day<date(?, '+1 month')) + ? <= ?
+            """, (day, reserve, day, available, month, month, reserve, self.monthly_tokens))
+            if not cursor.rowcount:
+                raise LLMError("editor budget exhausted")
+            self.store.db.execute("INSERT INTO editor_holds VALUES (?,?)", (cursor.lastrowid, hold))
+            return cursor.lastrowid
+
+    def month_costs(self, month):
+        row = self.store.db.execute("""SELECT coalesce(sum(billed),0), coalesce(sum(held),0)
+            FROM editor_ledger WHERE day>=? AND day<date(?, '+1 month')""", (month, month)).fetchone()
+        return {"month_cost_rub": row[0], "month_reserved_rub": row[1] / 1e6,
+                "month_limit_rub": self.monthly_rub}
 
     @property
     def enabled(self):
@@ -282,6 +317,7 @@ class DeepSeek:
         result["cost_rub"] = self.store.db.execute(
             "SELECT coalesce(sum(cost_rub),0) FROM editor_charges JOIN editor_requests "
             "ON request=editor_requests.id WHERE day=?", (_now().date().isoformat(),)).fetchone()[0]
+        result.update(self.month_costs(_now().strftime("%Y-%m-01")))
         return result
 
     # ------------------------------------------------------------------- http
@@ -305,6 +341,8 @@ class DeepSeek:
         import urllib.error
         import urllib.request
 
+        if self.monthly_rub is not None and self.provider != "aitunnel":
+            raise LLMError("ruble budget requires the AITUNNEL editor")
         payload = {
             "model": self.resolve_model(),
             "messages": messages,
@@ -334,17 +372,22 @@ class DeepSeek:
                     body = json.loads(read_body(response, self.timeout).decode("utf-8", "replace"))
                 usage = body.get("usage") or {}
                 content = (body.get("choices") or [{}])[0].get("message", {}).get("content", "")
-                if reservation and usage.get("prompt_tokens") and usage.get("completion_tokens") is not None:
-                    total = int(usage["prompt_tokens"]) + int(usage["completion_tokens"])
-                    self.store.db.execute("UPDATE editor_requests SET tokens=? WHERE id=?", (total, reservation))
-                    cost = usage.get("cost_rub")
-                    if isinstance(cost, (int, float)) and cost >= 0:
-                        self.store.db.execute("INSERT INTO editor_charges VALUES (?,?)", (reservation,cost))
-                    self.store.db.commit()
-                self.record_usage(int(usage.get("prompt_tokens") or 0),
-                                  int(usage.get("completion_tokens") or 0))
-                return content, int(usage.get("prompt_tokens") or 0), \
-                    int(usage.get("completion_tokens") or 0)
+                tokens_in = usage.get("prompt_tokens")
+                tokens_out = usage.get("completion_tokens")
+                measured = (type(tokens_in) is int and tokens_in > 0 and
+                            type(tokens_out) is int and tokens_out >= 0)
+                if reservation:
+                    with self.store.db:
+                        if measured:
+                            self.store.db.execute("UPDATE editor_requests SET tokens=? WHERE id=?",
+                                                  (tokens_in + tokens_out, reservation))
+                        cost = usage.get("cost_rub")
+                        if type(cost) in (int, float) and math.isfinite(cost) and cost > 0:
+                            self.store.db.execute("INSERT INTO editor_charges VALUES (?,?)", (reservation, cost))
+                if not measured:
+                    tokens_in = tokens_out = 0
+                self.record_usage(tokens_in, tokens_out)
+                return content, tokens_in, tokens_out
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:

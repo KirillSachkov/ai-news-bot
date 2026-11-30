@@ -252,11 +252,14 @@ def status_text(store, cfg, chat_id=None, fast=None, sources=None):
             selection.get("waiting_repeat", 0)))
         lines.append("слотов сейчас с учётом часа и суток: обычных %s, срочных %s" % (
             selection.get("normal_budget", 0), selection.get("breaking_budget", 0)))
-    if cfg.get("digest_mode"):
+    if cfg.get("ordinary_interval_seconds"):
+        lines.append("Проверка обычных новостей каждые %d мин, до %d за скользящие сутки. /digest — по запросу." %
+                     (cfg["ordinary_interval_seconds"] // 60, cfg.get("max_per_day", 8)))
+    elif cfg.get("digest_mode"):
         lines.append("Дайджест: %02d:00 МСК, до %d пунктов. /settings · /coverage" %
                      (cfg.get("digest_hour_msk",19),cfg.get("digest_items",5)))
     if store.kv_get("digest_inflight"):
-        lines.append("Подтверждение дайджеста не получено. Сверь чат: /delivery received или /delivery retry.")
+        lines.append("Подтверждение доставки не получено. Сверь чат: /delivery received или /delivery retry.")
     if store.kv_get("editor_unavailable_at"):
         lines.append("Последняя ошибка редактора: %s" % esc(store.kv_get("editor_unavailable_at")))
     if store.kv_get("paused") == "1":

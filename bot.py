@@ -249,7 +249,11 @@ def _once_built(args, sources, cfg, store, tg, llm):
             print("        %s" % (row.get("url") or ""))
         print("\n(candidates above)")
         print("\n=== would be sent RIGHT NOW (budget + dedupe applied, nothing marked) ===")
-        selection = pipeline.select_due(store, sources, cfg, force=False, dry=True, llm=preview_editor)
+        selection = []
+        if not runner.is_paused() and (not cfg.get("ordinary_interval_seconds") or
+                (store.kv_get("bootstrap_done") and not store.kv_get("digest_inflight"))):
+            selection = pipeline.select_due(store, sources, cfg, force=False, dry=True,
+                                            llm=preview_editor, ordinary=runner.ordinary_due())
         if not selection:
             print("  (nothing above the threshold right now)")
         for value, breaking, row in selection:

@@ -298,6 +298,11 @@ def save_repeat_state(store, nid, last_send_id, duplicate_of):
     store.db.commit()
 
 
+def digest_only(row, mode):
+    headline_tip = (row.get("source_group") == "community" and not row.get("summary") and scoring.event_topic(row))
+    return mode == "digest" or scoring.uncertain_event(row) or headline_tip
+
+
 def schedule_priority(row, cfg, user_rules):
     from .preferences import priority
     if not scoring.model_schedule_report(row) or priority(user_rules, row) in ("less", "digest"):
@@ -642,12 +647,17 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     live = bool(cfg.get("ordinary_interval_seconds"))
     ready_stories = {}
     last_send_id = store.last_send_id()
+    exhausted = {r["nid"] for r in store.db.execute(
+        "SELECT nid FROM repeat_failures WHERE last_send_id=? AND failures>=?", (last_send_id, max_failures))}
+    recent = recent_sent(store, cfg) if live else []
     def evidence(row):
         return (schedule_priority(row, cfg, user_rules), bool(index.get(row["source"], {}).get("official")),
                 bool(row.get("summary")))
     def remember_ready(row, verdict):
         story = row.get("story_id")
         if (not live or not story or not verdict or verdict.get("verdict") != "send"
+                or row["nid"] in exhausted or matches_recent(row, verdict, recent)
+                or digest_only(row, priority(user_rules, row))
                 or not render.article_copy(row, verdict) or not render.source_link(row.get("url"))
                 or effective_score(row, store, cfg, verdict=verdict) < float(cfg.get("min_score", 7))):
             return
@@ -915,7 +925,11 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
     live = bool(cfg.get("ordinary_interval_seconds"))
     if live:
         remaining = max(0, max_per_day - _sends_last_day(store, "news") - _sends_last_day(store, "digest"))
-        normal_budget = min(remaining, int(cfg.get("digest_items", 5)) if digest else int(ordinary))
+        if digest:
+            normal_budget = min(remaining, int(cfg.get("digest_items", 5)))
+        else:
+            ordinary_hour = sum(row.get("kind") in ("news", "digest") for row in hour_sends)
+            normal_budget = min(remaining, int(ordinary), max(0, max_per_hour - ordinary_hour))
         if digest:
             breaking_budget = 0
     elif cfg.get("digest_mode"):
@@ -1012,11 +1026,10 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
             breaking = True
         if (template or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True
-        headline_tip = (row.get("source_group") == "community" and not row.get("summary")
-                        and scoring.event_topic(row))
-        if mode in ("less", "digest") or scoring.uncertain_event(row) or publisher_digest or headline_tip:
+        only_digest = digest_only(row, mode) or publisher_digest
+        if mode == "less" or only_digest:
             breaking = False
-        if live and not digest and (mode == "digest" or scoring.uncertain_event(row) or publisher_digest or headline_tip):
+        if live and not digest and only_digest:
             continue
         if not render.article_copy(row, verdict):
             reasons["waiting_copy"] = reasons.get("waiting_copy", 0) + 1

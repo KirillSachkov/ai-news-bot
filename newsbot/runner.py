@@ -186,8 +186,9 @@ class Runner:
         if not self.chat_id or self.is_paused():
             return 0
         if not self.store.kv_get("digest_queue"):
+            last_send_id = self.store.last_send_id()
             chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True)
-            if not self.store.reserve_digest([row for _, _, row in chosen], day):
+            if not self.store.reserve_digest([row for _, _, row in chosen], day, last_send_id=last_send_id):
                 return 0
         return self.send_reserved()
 
@@ -197,9 +198,7 @@ class Runner:
         live = bool(self.cfg.get("ordinary_interval_seconds"))
         sent = 0
         while True:
-            claim = self.store.claim_digest_card(
-                ordinary_limit=self.cfg.get("max_per_day", 8) if live else None,
-                ordinary_gap=float(self.cfg.get("min_gap_minutes", 10))*60)
+            claim = self.store.claim_digest_card(live_cfg=self.cfg if live else None)
             if claim is None:
                 return sent
             row, silent = claim
@@ -235,6 +234,10 @@ class Runner:
                 and self.store.kv_get("last_digest_day") != day):
             self.send_digest(day)
 
+    def ordinary_due(self):
+        return (not self.cfg.get("ordinary_interval_seconds") or
+                time.time() >= float(self.store.kv_get("next_ordinary_check", "0")))
+
     def maybe_deliver(self, force=False):
         if not self.chat_id:
             return 0
@@ -242,19 +245,21 @@ class Runner:
             return 0
         interval = self.cfg.get("ordinary_interval_seconds")
         if interval:
+            if not self.store.kv_get("bootstrap_done"):
+                return 0
             if self.store.kv_get("digest_queue"):
                 return self.send_reserved()
             if self.store.kv_get("digest_inflight"):
                 return 0
-            now = time.time()
-            due = now >= float(self.store.kv_get("next_ordinary_check", "0"))
+            due = self.ordinary_due()
             if due:
-                self.store.kv_set("next_ordinary_check", now + interval)
+                self.store.kv_set("next_ordinary_check", time.time() + interval)
+            last_send_id = self.store.last_send_id()
             chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, ordinary=due)
             if not chosen:
                 return 0
             _, breaking, row = chosen[0]
-            if self.store.reserve_digest([row], kind="breaking" if breaking else "news"):
+            if self.store.reserve_digest([row], kind="breaking" if breaking else "news", last_send_id=last_send_id):
                 return self.send_reserved()
             return 0
         chosen = pipeline.select_due(self.store, self.sources, self.cfg, force=force,

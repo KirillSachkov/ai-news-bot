@@ -78,9 +78,55 @@ class MonthlyBudget(StoreCase):
 
 class LiveDelivery(StoreCase):
     def runner(self):
+        self.store.kv_set("bootstrap_done", "yes")
         self.store.kv_set("chat_id", 1)
         return Runner(Transport(), self.store, [], dict(CFG, digest_mode=True, ordinary_interval_seconds=600,
                       min_gap_minutes=10, max_per_day=8, send_delay_seconds=0), verbose=False)
+
+    def test_automatic_delivery_waits_for_first_sweep(self):
+        runner = self.runner()
+        self.store.kv_set("bootstrap_done", "")
+        self.add("First sweep backlog", verdict=judged(10))
+        self.assertEqual(runner.maybe_deliver(), 0)
+        self.assertFalse(self.store.kv_get("next_ordinary_check"))
+
+    def test_once_preview_observes_empty_check_cadence_and_live_once_claims_the_card(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        import bot
+        from test_editorial import FakeEditor
+
+        runner = self.runner()
+        self.add("Routine editor release", verdict=judged(8))
+        self.store.kv_set("next_ordinary_check", 2600)
+        preview = Namespace(dry_run=True, offline=True, no_fetch=True, top=0)
+        with patch("newsbot.runner.time.time", return_value=2500), redirect_stdout(io.StringIO()) as out:
+            bot._once_built(preview, [], runner.cfg, self.store, runner.tg, FakeEditor())
+        self.assertIn("nothing above the threshold right now", out.getvalue().split("RIGHT NOW")[-1])
+        self.assertEqual(self.store.kv_get("next_ordinary_check"), "2600")
+        runner.tg.fail = True
+        with patch("newsbot.runner.time.time", return_value=2601), redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                bot._once_built(Namespace(dry_run=False, no_fetch=True), [], runner.cfg, self.store, runner.tg, None)
+        self.assertTrue(self.store.kv_get("digest_inflight"))
+
+    def test_concurrent_send_spends_breaking_claim_before_transport(self):
+        runner = self.runner()
+        runner.cfg["breaking_max_per_day"] = 1
+        alert = self.add("Distinct alert", verdict=judged(10))
+        self.store.reserve_digest([self.store.item(alert)], kind="breaking")
+        self.send(self.add("Concurrent alert"), kind="breaking")
+        self.assertEqual(runner.maybe_deliver(), 0)
+        self.assertFalse(self.store.kv_get("digest_queue"))
+        self.assertEqual(self.status(alert), "pending")
+
+    def test_live_hourly_ordinary_limit_applies_to_selection_and_claim(self):
+        runner = self.runner()
+        runner.cfg["max_per_hour"] = 0
+        row = self.store.item(self.add("Normal report", verdict=judged(8)))
+        self.assertFalse(pipeline.select_due(self.store, [], runner.cfg))
+        self.store.reserve_digest([row], kind="news")
+        self.assertEqual(runner.maybe_deliver(), 0)
 
     def test_empty_check_survives_restart_and_does_not_hold_a_breaking_story(self):
         runner = self.runner()
@@ -138,3 +184,22 @@ class StoryBudget(StoreCase):
         cfg = dict(CFG, ordinary_interval_seconds=600, llm_min_heuristic=0, llm_delay_seconds=0)
         pipeline.rerank_pending(self.store, [{"name":"company","official":True}], cfg, judge)
         self.assertEqual(list(judge.judged), ["Anthropic confirms its enterprise update"])
+
+    def test_unusable_carrier_does_not_suppress_equally_strong_confirmation(self):
+        from test_model_schedule import NewsEditor, COPY
+        self.send(self.add("Unrelated delivered story"))
+        confirmed = []
+        for number, title in enumerate(("Rumor: Anthropic opens campus", "Kepler model safety investigation")):
+            blocked = self.add(title, verdict=judged(8, **COPY))
+            carrier = self.add("Confirmation of campus opening" if not number else "Independent Kepler investigation")
+            story = self.store.item(blocked)["story_id"]
+            self.store.db.execute("UPDATE items SET story_id=? WHERE nid=?", (story, carrier))
+            if number:
+                self.store.db.execute("INSERT INTO repeat_failures VALUES (?,?,2,'invalid','now')",
+                                      (blocked, self.store.last_send_id()))
+            confirmed.append(self.store.item(carrier)["title"])
+        self.store.db.commit()
+        judge = NewsEditor()
+        pipeline.rerank_pending(self.store, [], dict(CFG, ordinary_interval_seconds=600,
+                                llm_min_heuristic=0, llm_delay_seconds=0), judge)
+        self.assertCountEqual(judge.judged.keys(), confirmed)

@@ -189,17 +189,27 @@ class Runner:
             chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True)
             if not self.store.reserve_digest([row for _, _, row in chosen], day):
                 return 0
+        return self.send_reserved()
+
+    def send_reserved(self):
         from .telegram import InvalidCard, RejectedMessage
+        import json
+        live = bool(self.cfg.get("ordinary_interval_seconds"))
         sent = 0
         while True:
-            claim = self.store.claim_digest_card()
+            claim = self.store.claim_digest_card(
+                ordinary_limit=self.cfg.get("max_per_day", 8) if live else None,
+                ordinary_gap=float(self.cfg.get("min_gap_minutes", 10))*60)
             if claim is None:
                 return sent
             row, silent = claim
             if pipeline.too_old_to_send(row, self.cfg):
                 self.store.finish_digest(False, discard="stale")
                 continue
-            text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]))
+            kind = json.loads(self.store.kv_get("digest_inflight")).get("kind", "digest")
+            if kind != "digest":
+                row = pipeline.resolve_article_link(self.store, row, self.verbose)
+            text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
             if not text:
                 self.store.finish_digest(False, discard="pending")
                 continue
@@ -217,7 +227,7 @@ class Runner:
             sent += 1
 
     def scheduled_digest(self):
-        if not self.cfg.get("digest_mode") or self.is_paused() or not self.store.kv_get("bootstrap_done"):
+        if self.cfg.get("ordinary_interval_seconds") or not self.cfg.get("digest_mode") or self.is_paused() or not self.store.kv_get("bootstrap_done"):
             return
         now = datetime.now(timezone(timedelta(hours=3)))
         day = now.date().isoformat()
@@ -228,7 +238,24 @@ class Runner:
     def maybe_deliver(self, force=False):
         if not self.chat_id:
             return 0
-        if self.is_paused() and not force:
+        if self.is_paused() and (not force or self.cfg.get("ordinary_interval_seconds")):
+            return 0
+        interval = self.cfg.get("ordinary_interval_seconds")
+        if interval:
+            if self.store.kv_get("digest_queue"):
+                return self.send_reserved()
+            if self.store.kv_get("digest_inflight"):
+                return 0
+            now = time.time()
+            due = now >= float(self.store.kv_get("next_ordinary_check", "0"))
+            if due:
+                self.store.kv_set("next_ordinary_check", now + interval)
+            chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, ordinary=due)
+            if not chosen:
+                return 0
+            _, breaking, row = chosen[0]
+            if self.store.reserve_digest([row], kind="breaking" if breaking else "news"):
+                return self.send_reserved()
             return 0
         chosen = pipeline.select_due(self.store, self.sources, self.cfg, force=force,
                                      llm=self.llm)
@@ -292,6 +319,9 @@ class Runner:
                 text += ("\nAITUNNEL · %s · %s · сегодня %s/%s попыток, учтено %.3f ₽" % (
                     render.esc(self.llm.model), "включён" if self.llm.enabled else "без ключа",
                     usage["attempts"], self.llm.daily_calls, usage["cost_rub"]))
+                if usage["month_limit_rub"] is not None:
+                    text += ("\nЗа месяц UTC учтено %.3f ₽, в резерве %.3f ₽, лимит %s ₽." %
+                             (usage["month_cost_rub"], usage["month_reserved_rub"], usage["month_limit_rub"]))
             self.tg.send_message(chat_id, text)
         elif command in ("/follow", "/unfollow", "/sourceon", "/sourceoff"):
             message = preferences.update_sources(self.store, self.base_sources, command, text.partition(" ")[2].strip())
@@ -339,6 +369,8 @@ class Runner:
         elif command == "/settings":
             import json
             limits = {"digest_hour_msk":(0,23), "digest_items":(1,10), "breaking_max_per_day":(0,10)}
+            if self.cfg.get("ordinary_interval_seconds"):
+                del limits["digest_hour_msk"]
             args = text.split()[1:]
             saved = json.loads(self.store.kv_get("delivery_settings", "{}"))
             if len(args) == 2 and args[0] in limits and args[1].isascii() and args[1].isdigit():

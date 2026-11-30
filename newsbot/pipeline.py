@@ -639,8 +639,31 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     failures = judge_failures(store)
     # Some cycles can afford only one judgement. Rotate the first slot across
     # subjects, practical work and the overall ranking after successful calls.
-    eligible = [r for r in scored if needs_judgement(get_verdict(store, r["nid"]), llm)
-                and failures.get(r["nid"], 0) < max_failures]
+    live = bool(cfg.get("ordinary_interval_seconds"))
+    ready_stories = {}
+    last_send_id = store.last_send_id()
+    def evidence(row):
+        return (schedule_priority(row, cfg, user_rules), bool(index.get(row["source"], {}).get("official")),
+                bool(row.get("summary")))
+    def remember_ready(row, verdict):
+        story = row.get("story_id")
+        if (not live or not story or not verdict or verdict.get("verdict") != "send"
+                or not render.article_copy(row, verdict) or not render.source_link(row.get("url"))
+                or effective_score(row, store, cfg, verdict=verdict) < float(cfg.get("min_score", 7))):
+            return
+        repeat = repeat_state(store, row["nid"], last_send_id)
+        if repeat and repeat[0] == "repeat":
+            return
+        strength = evidence(row)
+        ready_stories[story] = max(ready_stories.get(story, strength), strength)
+    eligible = []
+    for row in scored:
+        verdict = get_verdict(store, row["nid"])
+        if needs_judgement(verdict, llm):
+            if failures.get(row["nid"], 0) < max_failures:
+                eligible.append(row)
+        else:
+            remember_ready(row, verdict)
     floor = float(cfg.get("practical_min_heuristic", 2.5))
     practical = [r for r in eligible if r["score"] >= floor and
                  index.get(r["source"], {}).get("editorial_lane") == "practical"]
@@ -685,6 +708,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 and recent_sent(store, cfg)):
             repeat_calls = check_repeats(store, sources, cfg, llm, limit=1, priority_only=schedule_waiting)
         for row in ordered:
+            previous = ready_stories.get(row.get("story_id"))
+            if previous is not None and previous >= evidence(row):
+                continue
             if llm_used >= max_llm:
                 break
             verdict = get_verdict(store, row["nid"])
@@ -722,6 +748,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                     if store.kv_get("editor_unavailable_at"):
                         store.kv_set("editor_unavailable_at", "")
                     set_verdict(store, row["nid"], verdict)
+                    remember_ready(row, verdict)
                     turn = (turn + 1) % len(lanes)
                     store.kv_set("editor_shortlist_turn", str(turn))
             if verdict:
@@ -851,7 +878,7 @@ def is_breaking_now(value, base_value, row, cfg, weights, stats, age, verdict):
     return confirmed and base_value >= float(cfg.get("breaking_corroborated_score", 8.0))
 
 
-def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=False):
+def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=False, ordinary=True):
     """Pick the items to deliver right now under the anti-spam budget.
 
     Makes no network calls: it runs in the Telegram thread. With dry=True
@@ -885,7 +912,13 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
     if _sends_last_day(store, "breaking") >= max_breaking_day:
         breaking_budget = 0
 
-    if cfg.get("digest_mode"):
+    live = bool(cfg.get("ordinary_interval_seconds"))
+    if live:
+        remaining = max(0, max_per_day - _sends_last_day(store, "news") - _sends_last_day(store, "digest"))
+        normal_budget = min(remaining, int(cfg.get("digest_items", 5)) if digest else int(ordinary))
+        if digest:
+            breaking_budget = 0
+    elif cfg.get("digest_mode"):
         normal_budget = int(cfg.get("digest_items", 5)) if digest else 0
         if digest:
             normal_budget = min(normal_budget, max(0, max_per_day - _sends_last_day(store, "digest")))
@@ -893,7 +926,8 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
 
     # Both gaps are carried through the loop and reset on every pick, so a batch
     # cannot fire several messages back to back the way it used to.
-    gap = _seconds_since_last(store)
+    gap = (min(_seconds_since_kind(store, "news"), _seconds_since_kind(store, "digest"))
+           if live else _seconds_since_last(store))
     gap_breaking = _seconds_since_kind(store, "breaking")
     recent = recent_sent(store, cfg)
     last_id = store.last_send_id()
@@ -982,12 +1016,16 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
                         and scoring.event_topic(row))
         if mode in ("less", "digest") or scoring.uncertain_event(row) or publisher_digest or headline_tip:
             breaking = False
+        if live and not digest and (mode == "digest" or scoring.uncertain_event(row) or publisher_digest or headline_tip):
+            continue
         if not render.article_copy(row, verdict):
             reasons["waiting_copy"] = reasons.get("waiting_copy", 0) + 1
             continue
         candidates.append((value, breaking, row, verdict))
     candidates.sort(key=lambda entry: (entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
+    if live and not digest and breaking_budget and gap_breaking >= breaking_gap:
+        candidates.sort(key=lambda entry: entry[1], reverse=True)
     # One of several digest places can surface a significant adjacent topic.
     # All normal trust, score, freshness and repeat gates have already run.
     if digest and normal_budget > 1:
@@ -1024,6 +1062,8 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         else:
             continue
         chosen.append((value, lane == "breaking", row))
+        if live and not digest:
+            break
         chosen_titles.append(row.get("title") or "")
         chosen_entries.append(recent_entry(row, verdict))
         if story_id:
@@ -1046,24 +1086,28 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
 # stage 4: deliver
 # --------------------------------------------------------------------------- #
 
-def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
+def resolve_article_link(store, row, verbose=False):
     from .http import final_url, google_news_url
+    url = row.get("url") or ""
+    # Aggregator feeds hand out redirect blobs; resolve once at send time so
+    # the reader gets the publisher's real article link — in the card text,
+    # where it can be copied, and on the button.
+    if "news.google.com" in url:
+        resolved = google_news_url(url) or final_url(url)
+        if resolved and "news.google.com" not in resolved:
+            store.set_url(row["nid"], resolved)
+            row = dict(row)
+            row["url"] = resolved
+        elif verbose:
+            print("  [!] google link not resolved nid=%s" % row["nid"])
+    return row
 
+
+def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
     sent = 0
     for value, breaking, row in chosen:
         verdict = get_verdict(store, row["nid"])
-        url = row.get("url") or ""
-        # Aggregator feeds hand out redirect blobs; resolve once at send time so
-        # the reader gets the publisher's real article link — in the card text,
-        # where it can be copied, and on the button.
-        if "news.google.com" in url:
-            resolved = google_news_url(url) or final_url(url)
-            if resolved and "news.google.com" not in resolved:
-                store.set_url(row["nid"], resolved)
-                row = dict(row)
-                row["url"] = resolved
-            elif verbose:
-                print("  [!] google link not resolved nid=%s" % row["nid"])
+        row = resolve_article_link(store, row, verbose)
         text = render.item_card(row, verdict=verdict, breaking=breaking)
         if not text:
             continue
@@ -1097,7 +1141,7 @@ def bootstrap(store, tg, chat_id, sources, stats, cfg, verbose=False, llm=None):
         return False
     limit = int(cfg.get("bootstrap_items", 3))
     try:
-        chosen = select_due(store, sources, cfg, force=True, llm=llm)[:limit]
+        chosen = [] if cfg.get("ordinary_interval_seconds") else select_due(store, sources, cfg, force=True, llm=llm)[:limit]
     except Exception:
         chosen = []
     store.mark_all_pending_dropped("bootstrap")

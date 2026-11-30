@@ -442,7 +442,7 @@ class Store:
                 self.db.execute("UPDATE items SET status=? WHERE nid=?", (status, nid))
             self.db.commit()
 
-    def reserve_digest(self, rows, day=None):
+    def reserve_digest(self, rows, day=None, kind="digest"):
         nids = [row["nid"] for row in rows]
         if not nids:
             return False
@@ -458,10 +458,10 @@ class Store:
                 return False
             self.db.execute("UPDATE items SET status='digest_sending' WHERE nid IN (" + ids + ")", nids)
             self.db.execute("INSERT OR REPLACE INTO kv VALUES ('digest_queue',?)",
-                            (json.dumps({"ids": nids, "day": day, "silent": False}),))
+                            (json.dumps({"ids": nids, "day": day, "silent": False, "kind": kind}),))
         return True
 
-    def claim_digest_card(self):
+    def claim_digest_card(self, ordinary_limit=None, ordinary_gap=0):
         """Claim exactly one Telegram send. An ambiguous send stays inflight."""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -469,9 +469,19 @@ class Store:
             if not raw or self.kv_get("digest_inflight"):
                 return None
             batch = json.loads(raw)
+            kind = batch.get("kind", "digest")
+            if ordinary_limit is not None and kind != "breaking":
+                count, gap = self.db.execute("""
+                    SELECT count(*), (julianday('now')-julianday(max(ts)))*86400 FROM sends
+                    WHERE kind IN ('news','digest') AND julianday(ts)>julianday('now')-1""").fetchone()
+                if count >= ordinary_limit or (kind == "news" and gap is not None and gap < ordinary_gap):
+                    self.db.executemany("UPDATE items SET status='pending' WHERE nid=? AND status='digest_sending'",
+                                        [(nid,) for nid in batch["ids"]])
+                    self.db.execute("DELETE FROM kv WHERE k='digest_queue'")
+                    return None
             nid = batch["ids"][0]
             self.db.execute("INSERT INTO kv VALUES ('digest_inflight',?)",
-                            (json.dumps({"ids": [nid], "day": batch["day"]}),))
+                            (json.dumps({"ids": [nid], "day": batch["day"], "kind": kind}),))
             return self.item(nid), batch["silent"]
 
     def finish_digest(self, delivered, discard=None):
@@ -485,6 +495,9 @@ class Store:
             # without a queue. Keep its all-or-nothing confirmation semantics.
             raw_queue = self.kv_get("digest_queue")
             batch = json.loads(raw_queue) if raw_queue else None
+            kind = attempt.get("kind", "digest")
+            if kind != "digest" and not delivered and not discard:
+                discard = "pending"  # Re-evaluate the live card on the next selection.
             stamp = utc_now()
             for nid in attempt["ids"]:
                 if not delivered:
@@ -493,7 +506,7 @@ class Store:
                                         (discard or "pending", nid))
                     continue
                 self.db.execute("UPDATE items SET status='sent',sent_at=? WHERE nid=?", (stamp,nid))
-                self.db.execute("INSERT INTO sends(ts,nid,kind) VALUES (?,?,'digest')",(stamp,nid))
+                self.db.execute("INSERT INTO sends(ts,nid,kind) VALUES (?,?,?)",(stamp,nid,kind))
                 self.db.execute("UPDATE stories SET sent_nid=?,sent_at=? WHERE story_id="
                                 "(SELECT story_id FROM items WHERE nid=?) AND sent_nid IS NULL",(nid,stamp,nid))
             if batch and (delivered or discard):

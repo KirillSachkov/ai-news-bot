@@ -69,7 +69,9 @@ class Telegram:
                 raise TelegramError("%s: %s" % (method, last_error))
             except Exception as exc:
                 last_error = "%s: %s" % (type(exc).__name__, exc)
-                if attempt < 2 and method != "sendMessage":
+                if method == "sendMessage":
+                    raise TelegramError("%s: %s" % (method, last_error)) from exc
+                if attempt < 2:
                     time.sleep(1.5 * (attempt + 1))
                     continue
         raise TelegramError("%s: %s" % (method, last_error))

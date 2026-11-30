@@ -186,3 +186,11 @@ class Regressions(StoreCase):
             self.assertTrue(after.exists_url("https://example.com/1"))
         finally:
             after.close()
+
+class UncertainTransport(unittest.TestCase):
+    def test_single_attempt_when_send_outcome_unknown(self):
+        from newsbot.telegram import Telegram, TelegramError
+        with patch("urllib.request.urlopen",side_effect=TimeoutError()) as wire:
+            with self.assertRaises(TelegramError):
+                Telegram("unit-test").send_message(1,"digest")
+        self.assertEqual(wire.call_count,1)

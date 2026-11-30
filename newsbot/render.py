@@ -120,7 +120,7 @@ def item_card(item, verdict=None, breaking=False, reason=None, story=None):
     story = story or {}
     icon, label = RUBRIC[rubric_of(verdict)]
     prefix = "\U0001F525 " if breaking else ""
-    fallback_title, fallback_body = fallback_copy(item) if not verdict else (item.get("title"),item.get("summary"))
+    fallback_title, fallback_body = fallback_copy(item)
     title = esc_clip(verdict.get("title_ru") or fallback_title or "Без заголовка", 300)
 
     body = verdict.get("summary_ru") or fallback_body or ""
@@ -210,7 +210,7 @@ def digest(store, chosen):
     rows = []
     for number, (_, _, row) in enumerate(chosen, 1):
         verdict = pipeline.get_verdict(store, row["nid"]) or {}
-        fallback_title, fallback_body = fallback_copy(row) if not verdict else (row["title"],row.get("summary"))
+        fallback_title, fallback_body = fallback_copy(row)
         title = esc_clip(verdict.get("title_ru") or fallback_title, 120)
         summary = esc_clip(verdict.get("summary_ru") or fallback_body or "", 220)
         url = row.get("url") or ""

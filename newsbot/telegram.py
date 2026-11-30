@@ -55,7 +55,11 @@ class Telegram:
                 except Exception:
                     pass
                 last_error = "HTTP %s %s" % (exc.code, detail)
-                if method == "sendMessage" and exc.code == 400:
+                if method == "sendMessage" and exc.code == 400 and any(
+                        reason in detail.lower() for reason in (
+                            "can't parse entities", "message is too long", "message text is empty",
+                            "button_url_invalid", "button_data_invalid", "wrong http url",
+                            "unsupported url protocol", "can't parse inline keyboard button")):
                     raise InvalidCard("%s: %s" % (method, last_error))
                 if method == "sendMessage" and 400 <= exc.code < 500 and exc.code != 429:
                     raise RejectedMessage("%s: %s" % (method, last_error))

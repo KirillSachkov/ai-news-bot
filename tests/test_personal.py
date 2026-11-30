@@ -291,3 +291,31 @@ class CardBatchRecovery(StoreCase):
                                      "url":"https://example.com/one"})
             self.assertIn("Подробности можно прочитать в источнике.",card)
             self.assertNotIn("фрагмент",card)
+
+    def test_http_400_missing_chat_keeps_queue_until_chat_recovers(self):
+        import io
+        from urllib.error import HTTPError
+        from newsbot.telegram import RejectedMessage, Telegram
+        from newsbot.runner import Runner
+        from test_audit import Transport
+        from test_editorial import CFG, judged
+        self.store.kv_set("chat_id", 1)
+        for t in ("Local model","Editor plugins"):
+            self.add(t,verdict=judged(8,t))
+        cfg = dict(CFG,digest_mode=True)
+        error = HTTPError("https://example.test",400,"bad request",{},
+                          io.BytesIO(b'{"description":"Bad Request: chat not found"}'))
+        with patch("urllib.request.urlopen",side_effect=error):
+            with self.assertRaises(RejectedMessage):
+                Runner(Telegram("unit"),self.store,[],cfg).send_digest()
+        self.assertEqual(Runner(Transport(),self.store,[],cfg).send_digest(),2)
+
+    def test_http_400_malformed_entities_is_a_card_rejection(self):
+        import io
+        from urllib.error import HTTPError
+        from newsbot.telegram import InvalidCard, Telegram
+        error = HTTPError("https://example.test",400,"bad request",{},
+                          io.BytesIO(b"Bad Request: can't parse entities"))
+        with patch("urllib.request.urlopen",side_effect=error):
+            with self.assertRaises(InvalidCard):
+                Telegram("unit").send_message(1,"broken")

@@ -101,7 +101,11 @@ _MODEL_FAMILY = r"(?:claude|gpt|gemini|llama|grok|qwen)"
 _CHANGE_VERB = (r"(?:delays?|delayed|pauses?|paused|postpones?|postponed|halts?|halted|"
                 r"resumes?|resumed|cancels?|cancelled|canceled|"
                 r"перен[её]с\w*|отложил\w*|приостановил\w*|возобновил\w*|отменил\w*)")
-_MODEL = rf"(?:models?|модел\w*(?:\s+{_MODEL_FAMILY})?|{_MODEL_FAMILY}(?:[- .]\d+(?:\.\d+)*)?)"
+_MODEL_VERSION = r"[- ]\d+(?:\.\d+)*"
+_MODEL_EDITION = r"[- ](?:opus|sonnet|haiku|pro|flash|ultra|nano|mini|max)"
+_MODEL_LABEL = (rf"{_MODEL_FAMILY}(?:(?:{_MODEL_VERSION})(?:{_MODEL_EDITION})?|"
+                rf"(?:{_MODEL_EDITION})(?:{_MODEL_VERSION})?)?")
+_MODEL = rf"(?:models?|модел\w*(?:\s+{_MODEL_LABEL})?|{_MODEL_LABEL})"
 _STAGE = r"(?:pre-?training|training|launch(?:es)?|releases?|rollout|(?:предобучени|обучени|релиз|выпуск|запуск)\w*)"
 _MODIFIERS = r"(?:(?:the|its|our|of|on|for|next(?:-generation)?|frontier|flagship|new|ai|нов\w*|сво\w*)\s+)*"
 _SCHEDULE_OBJECT = rf"{_MODIFIERS}(?:{_STAGE}\s+{_MODIFIERS}{_MODEL}|{_MODEL}\s+{_STAGE})"

@@ -7,7 +7,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from .score import event_topic, uncertain_event
+from .score import uncertain_event
 
 VERDICT_LABEL = {"good": "✅ Полезно", "bad": "❌ Не то", "known":"Уже знал", "offtopic":"Не моя тема", "vague":"Мало фактов", "ad":"Реклама", "repeat":"Повтор"}
 
@@ -42,23 +42,6 @@ def message_parts(text, limit=3900):
     return parts
 
 
-def fallback_copy(item):
-    """Short, attributable Russian framing for an untranslated original."""
-    title = item.get("title") or "Новый материал"
-    if (item.get("extra") or {}).get("price_change"):
-        return title, item.get("summary") or ""
-    if any("а" <= c.lower() <= "я" for c in title):
-        return title, item.get("summary") or ""
-    source = item.get("source") or "источник"
-    if event_topic(item) and publisher_excerpt(item):
-        return title, publisher_excerpt(item)
-    if source.endswith("_status"):
-        return "Обновление статуса сервиса", "Оператор сообщил об изменении: «%s»." % title
-    if source.endswith(("_releases", "_cli", "_changelog")) or source in ("gh_claude_code","codex_product","t3_code"):
-        return "Изменение продукта", "Разработчик опубликовал обновление «%s»." % title
-    return "Новый материал", "Материал опубликован под названием «%s»." % title
-
-
 def source_link(url):
     try:
         parsed = urlsplit(url or "")
@@ -71,7 +54,8 @@ def source_link(url):
         host = host[4:]
     labels = {"github.com": "GitHub", "news.google.com": "Google News",
               "huggingface.co": "Hugging Face", "news.ycombinator.com": "Hacker News",
-              "bsky.app": "Bluesky", "t.me": "Telegram"}
+              "bsky.app": "Bluesky", "t.me": "Telegram", "xakep.ru": "Хакер",
+              "nplus1.ru":"N + 1", "cyberscoop.com":"CyberScoop", "quantamagazine.org":"Quanta Magazine"}
     label = labels.get(host, host)
     parts = parsed.path.strip("/").split("/")
     if host == "github.com" and len(parts) >= 2 and all(
@@ -80,52 +64,80 @@ def source_link(url):
     return '<a href="%s">%s</a>' % (html.escape(url, quote=True), esc(label))
 
 
-def short_description(text):
-    """Prefer at most two complete sentences; preserve decimals, versions and domains."""
-    text = " ".join(str(text or "").split())
-    sentences = re.split(r'(?<=[.!?])\s+(?=[А-ЯЁA-Z0-9«"])', text)
-    selected = []
-    for sentence in sentences[:2]:
-        if sentence.endswith(("...", "…")) or not sentence.rstrip('»”"').endswith((".", "!", "?")):
-            break
-        if selected and len(" ".join(selected + [sentence])) > 250:
-            break
-        selected.append(sentence)
-    result = " ".join(selected)
-    if not result or len(result) > 600:
-        return "Подробности можно прочитать в источнике."
-    return result
+_SENTENCES = re.compile(r'(?<=[.!?])\s+(?=[А-ЯЁA-Z0-9«"])')
+_PRIVATE = re.compile(r"\bКирилл\w*|стоит открыть источник|зачем открыть|подробност\w* (?:можно прочитать |по ссылке|в источнике)|"
+                      r"(?:детали|методология)\s*[-—–]?\s*в источнике|почему зайдёт|"
+                      r"полезно (?:тем|как пример)|прямой сигнал|материал опубликован под названием|^(?:главное|что известно|черновик)\s*:|https?://", re.I)
+_QUALIFIED = re.compile(r"по версии|по данным|по словам|сообщ\w*|предполож|возможно|мог(?:ли|ла|ут)|"
+                        r"не подтвержд|нет подтвержд|слух|пока не|счита\w*|подозрева\w*", re.I)
+_RUSSIAN = re.compile(r"[А-Яа-яЁё]{2,}")
+
+
+def complete_sentences(text):
+    for sentence in _SENTENCES.split(" ".join(str(text or "").split())):
+        ending = sentence.rstrip('»”"')
+        if (ending.endswith((".", "!", "?")) and not ending.endswith(("...", "…"))
+                and not _PRIVATE.search(sentence)):
+            yield sentence
 
 
 def publisher_excerpt(item):
-    """Only complete, non-repeated reporting can stand in for an edited summary."""
-    raw = (item.get("summary") or "").split("The post ")[0].strip()
-    excerpt = short_description(raw)
-    if excerpt == "Подробности можно прочитать в источнике.":
-        return ""
-    if excerpt.rstrip(" .") == (item.get("title") or "").rstrip(" ."):
-        return ""
-    return excerpt
+    """Keep useful evidence for the editor, including foreign-language reports."""
+    raw = (item.get("summary") or "").split("The post ")[0]
+    title = (item.get("title") or "").strip().rstrip(".")
+    return next((s for s in complete_sentences(raw) if s.rstrip(".") != title), "")
+
+
+def article_copy(item, verdict=None):
+    """A reusable headline and paragraphs, or no news post until there is copy."""
+    verdict = verdict or {}
+    title = " ".join((verdict.get("title_ru") or item.get("title") or "").split())
+    source_title = item.get("title") or ""
+    if not title or len(title) > 200 or _PRIVATE.search(title) or not _RUSSIAN.search(title):
+        return None
+    uncertain = uncertain_event(item) or bool(re.search(r"по версии|могли стоять", item.get("summary") or "", re.I))
+    edited = verdict.get("summary_ru") or ""
+    paragraphs = []
+    for block in re.split(r"\n\s*\n", edited):
+        sentences = list(complete_sentences(block))
+        paragraph = " ".join(sentences)
+        if paragraph:
+            paragraphs.append(paragraph)
+    if not paragraphs:
+        if (item.get("extra") or {}).get("price_change"):
+            paragraphs = ["Цена указана в долларах США при помесячной оплате."]
+        else:
+            excerpt = publisher_excerpt(item)
+            if not _RUSSIAN.search(source_title) or not _RUSSIAN.search(excerpt) or len(excerpt.split()) > 25:
+                return None
+            title = " ".join(source_title.split())
+            if uncertain and not _QUALIFIED.search(title):
+                # When the outlet qualifies only the attackers’ identity, keep
+                # the event in the headline and its attribution in the quote.
+                neutral = re.sub(r"^[А-ЯЁ][а-яё-]+ские хакеры\b", "Хакеры", title)
+                attributed_identity = re.search(r"за котор\w*,? предположительно,? сто", excerpt, re.I)
+                if neutral != title and attributed_identity:
+                    title = neutral
+                else:
+                    title = "По версии издания, " + title[:1].lower() + title[1:]
+            paragraphs = ["«" + excerpt.rstrip(".") + "»."]
+    if (len(paragraphs) > 2 or len(title) > 200 or _PRIVATE.search(title)
+            or title.endswith(("…", "...")) or title.casefold() in {"новый материал", "изменение продукта", "обновление статуса сервиса"}
+            or any(len(p) > 700 or not _RUSSIAN.search(p) or p.strip('«». ').casefold() == title.strip(". ").casefold()
+                   for p in paragraphs)):
+        return None
+    if uncertain_event(item) and not _QUALIFIED.search(" ".join([title] + paragraphs)):
+        return None
+    return title, paragraphs
 
 
 def item_card(item, verdict=None, breaking=False):
-    verdict = verdict or {}
-    fallback_title, fallback_body = fallback_copy(item)
-    title = " ".join((verdict.get("title_ru") or fallback_title).split())
-    if len(title) > 200:
-        title = title[:197].rsplit(" ", 1)[0].rstrip(" ,;:.") + "…"
-    body = short_description(verdict.get("summary_ru") or fallback_body)
-    lines = [("<b>Срочно · " if breaking else "<b>") + esc(title) + "</b>"]
-    if body:
-        lines.append(esc(body))
-    if (item.get("extra") or {}).get("summary_truncated"):
-        lines.append("<i>В источнике доступно сокращённое описание.</i>")
-    if uncertain_event(item):
-        lines.append("<i>Обсуждаемая версия требует независимого подтверждения.</i>")
+    copy = article_copy(item, verdict)
     link = source_link(item.get("url"))
-    if link:
-        lines.append(link)
-    return "\n\n".join(lines)
+    if not copy or not link:
+        return ""
+    title, paragraphs = copy
+    return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), "Источник · " + link])
 
 
 def feedback_keyboard(nid):

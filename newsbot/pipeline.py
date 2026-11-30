@@ -946,6 +946,9 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
                         and scoring.event_topic(row))
         if mode in ("less", "digest") or scoring.uncertain_event(row) or publisher_digest or headline_tip:
             breaking = False
+        if not render.article_copy(row, verdict):
+            reasons["waiting_copy"] = reasons.get("waiting_copy", 0) + 1
+            continue
         candidates.append((value, breaking, row, verdict))
     candidates.sort(key=lambda entry: (entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
@@ -1026,6 +1029,8 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
             elif verbose:
                 print("  [!] google link not resolved nid=%s" % row["nid"])
         text = render.item_card(row, verdict=verdict, breaking=breaking)
+        if not text:
+            continue
         keyboard = render.feedback_keyboard(row["nid"])
         try:
             tg.send_message(chat_id, text, keyboard=keyboard)

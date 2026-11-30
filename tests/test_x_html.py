@@ -41,7 +41,7 @@ class ProfileTest(unittest.TestCase):
         item=x_html.parse_profile(page([entry]),'karpathy')[0]
         self.assertTrue(item['extra']['summary_truncated'])
         self.assertEqual(len(item['summary']),1200)
-        self.assertIn('сокращённое описание',render.item_card(item))
+        self.assertEqual(render.item_card(item), '')
 
     def test_other_author_and_retweet_do_not_masquerade_as_owner(self):
         entry=copy.deepcopy(FIXTURES[0]);entry['tweet_results']['result']['core']['user_results']['result']['core']['screen_name']='other'

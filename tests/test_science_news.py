@@ -63,7 +63,7 @@ class ScienceNews(StoreCase):
         self.assertEqual(self.select(cfg), [])
 
     def test_publisher_fallback_delivers_event_in_digest_only(self):
-        nid = self.add(CIRG, source="cyberscoop", summary="There is no public evidence of a practical break.")
+        nid = self.add("Криптографы создали рабочую группу", source="cyberscoop", summary="Специалисты помогут раскрывать криптографические инциденты.")
         self.add(CIRG, source="hn_crypto")
         self.store.kv_set("editor_unavailable_at", iso())
         sources = [{"name":"cyberscoop", "type":"rss", "editorial_fallback":True}]
@@ -73,7 +73,7 @@ class ScienceNews(StoreCase):
         picks = pipeline.select_due(self.store,sources,cfg,llm=FakeJudge(),digest=True)
         self.assertEqual([row["nid"] for _,_,row in picks], [nid])
         card = render.item_card(picks[0][2])
-        self.assertIn("no public evidence", card)
+        self.assertIn("Специалисты помогут", card)
         self.assertIn("example.com", card)
         self.assertNotIn("Новый материал", card)
         self.send(nid)
@@ -96,9 +96,9 @@ class ScienceNews(StoreCase):
                    {"name":"cyberscoop","type":"rss","group":"media","editorial_fallback":True}]
         def fetch(source, **kwargs):
             publisher = source["type"] == "rss"
-            return [{"uid":source["name"]+"42", "source":source["name"], "title":CIRG,
+            return [{"uid":source["name"]+"42", "source":source["name"], "title":"Криптографы создали рабочую группу" if publisher else CIRG,
                      "url":"https://example.org/investigation", "published":iso(),
-                     "summary":"The group was formed on Monday. Rumors of a break remain unconfirmed." if publisher else ""}], None, {}
+                     "summary":"Группа будет изучать криптографические инциденты. Слухи о взломе пока не подтверждены." if publisher else ""}], None, {}
         cfg = dict(CFG, digest_mode=True, official_fallback=True, digest_items=2)
         with patch.object(pipeline, "fetch_source", side_effect=fetch):
             stats = pipeline.collect(self.store, sources[:1], cfg)
@@ -115,7 +115,7 @@ class ScienceNews(StoreCase):
         picks = pipeline.select_due(self.store,sources,cfg,llm=FakeJudge(),digest=True)
         self.assertEqual(len(picks), 2)
         chosen = next(row for _, _, row in picks if row["source"] == "cyberscoop")
-        self.assertIn("remain unconfirmed", render.item_card(chosen))
+        self.assertIn("версии издания", render.item_card(chosen))
 
     def test_hn_search_views_do_not_multiply_attention(self):
         sources = [{"name":name,"type":"hn_topic","group":"community"} for name in ("hn_proof","hn_hypothesis")]

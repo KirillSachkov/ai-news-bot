@@ -289,7 +289,7 @@ class CardBatchRecovery(StoreCase):
         for summary in ("", "Незаконченный фрагмент...", "Незаконченный фрагмент"):
             card = render.item_card({"title":"Обновление агента", "summary":summary,
                                      "url":"https://example.com/one"})
-            self.assertIn("Подробности можно прочитать в источнике.",card)
+            self.assertEqual(card,"")
             self.assertNotIn("фрагмент",card)
 
     def test_http_400_missing_chat_keeps_queue_until_chat_recovers(self):

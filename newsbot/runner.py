@@ -199,9 +199,12 @@ class Runner:
             if pipeline.too_old_to_send(row, self.cfg):
                 self.store.finish_digest(False, discard="stale")
                 continue
+            text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]))
+            if not text:
+                self.store.finish_digest(False, discard="pending")
+                continue
             try:
-                self.tg.send_message(self.chat_id, render.item_card(
-                    row, verdict=pipeline.get_verdict(self.store, row["nid"])),
+                self.tg.send_message(self.chat_id, text,
                     keyboard=render.feedback_keyboard(row["nid"]), silent=silent)
             except InvalidCard as exc:
                 self.store.finish_digest(False, discard="rejected")
@@ -357,14 +360,14 @@ class Runner:
                 self.tg.send_message(chat_id, part)
         elif command == "/last":
             rows = self.store.recent_sent(10)
-            if not rows:
-                self.tg.send_message(chat_id, "Пока ничего не отправлял.")
-            else:
-                for row in rows:
-                    verdict = pipeline.get_verdict(self.store, row["nid"])
-                    self.tg.send_message(
-                        chat_id, render.item_card(row, verdict=verdict),
-                        keyboard=None if row.get("feedback") else render.feedback_keyboard(row["nid"]))
+            articles = [(row, render.item_card(row, pipeline.get_verdict(self.store, row["nid"])))
+                        for row in rows]
+            if not any(text for _, text in articles):
+                self.tg.send_message(chat_id, "Пока нет готовых постов в истории.")
+            for row, article in articles:
+                if article:
+                    self.tg.send_message(chat_id, article, keyboard=None if row.get("feedback")
+                                         else render.feedback_keyboard(row["nid"]))
         elif command == "/digest":
             if self._digest_busy:
                 self.tg.send_message(chat_id, "Сбор уже запрошен. Сообщу результат.")

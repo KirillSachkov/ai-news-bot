@@ -102,6 +102,7 @@
   "digest_hour_msk": 19,
   "official_fallback": true,
   "editor_daily_calls": 90,
+  "editor_schedule_reserve": 4,
   "editor_monthly_tokens": 4000000,
   "event_llm_slots": 2,
   "editor_pacing_burst": 5

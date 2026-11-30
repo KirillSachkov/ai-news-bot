@@ -96,6 +96,50 @@ def uncertain_event(item):
     return bool(_SPECULATION.search(text) or _CIPHER_CLAIM.search(text))
 
 
+_MODEL_MAKER = r"(?:anthropic|openai|deepmind|google|meta|xai|deepseek|mistral|alibaba)"
+_MODEL_FAMILY = r"(?:claude|gpt|gemini|llama|grok|qwen)"
+_CHANGE_VERB = (r"(?:delays?|delayed|pauses?|paused|postpones?|postponed|halts?|halted|"
+                r"resumes?|resumed|cancels?|cancelled|canceled|"
+                r"перен[её]с\w*|отложил\w*|приостановил\w*|возобновил\w*|отменил\w*)")
+_MODEL_VERSION = r"[- ]\d+(?:\.\d+)*"
+_MODEL_EDITION = r"[- ](?:opus|sonnet|haiku|pro|flash|ultra|nano|mini|max)"
+_MODEL_LABEL = (rf"{_MODEL_FAMILY}(?:(?:{_MODEL_VERSION})(?:{_MODEL_EDITION})?|"
+                rf"(?:{_MODEL_EDITION})(?:{_MODEL_VERSION})?)?")
+_MODEL = rf"(?:models?|модел\w*(?:\s+{_MODEL_LABEL})?|{_MODEL_LABEL})"
+_STAGE = r"(?:pre-?training|training|launch(?:es)?|releases?|rollout|(?:предобучени|обучени|релиз|выпуск|запуск)\w*)"
+_MODIFIERS = r"(?:(?:the|its|our|of|on|for|next(?:-generation)?|frontier|flagship|new|ai|нов\w*|сво\w*)\s+)*"
+_SCHEDULE_OBJECT = rf"{_MODIFIERS}(?:{_STAGE}\s+{_MODIFIERS}{_MODEL}|{_MODEL}\s+{_STAGE})"
+# A following noun can change what was actually postponed ("model release notes").
+_OBJECT_END = (r"(?=$|[^\w\s]|\s+(?:by|until|to|for|after|over|as|following|amid|while|and|"
+               r"citing|again|indefinitely|from|because|на|до|после|из-за|ради|в|и)\b)")
+_ACTIVE_CHANGE = re.compile(
+    rf"\b{_MODEL_MAKER}\s+(?:(?:says|said|confirms|confirmed)\s+it\s+)?(?:has\s+)?"
+    rf"[\"“‘']?{_CHANGE_VERB}\s+{_SCHEDULE_OBJECT}\b{_OBJECT_END}", re.I)
+_PASSIVE_CHANGE = re.compile(
+    rf"\b(?:(?P<maker>{_MODEL_MAKER})(?:['’]s)?\s+)?(?P<object>{_SCHEDULE_OBJECT})\s+"
+    rf"(?:(?:is|was|has been)\s+)?{_CHANGE_VERB}\b{_OBJECT_END}", re.I)
+_NAMED_MODEL = re.compile(rf"\b{_MODEL_FAMILY}\b", re.I)
+_TENTATIVE_SCHEDULE = re.compile(
+    r"\?|\b(?:might|could|would|should|if|denies|denied|considering|not|never)\b|"
+    r"\b(?:может|могут|якобы|если|не|опроверг\w*)\b", re.I)
+
+
+def model_schedule_report(item):
+    """A reported change to a major lab's training or release timetable."""
+    title = item.get("title") or ""
+    attributed = item.get("source_group") in {"media", "ai_lab", "ru"}
+    if item.get("source") in {"gnews_ai_en", "gnews_ai_ru"}:
+        title, separator, publisher = title.rpartition(" - ")
+        attributed = bool(separator and publisher.strip())
+    if (not attributed or uncertain_event(item) or _TENTATIVE_SCHEDULE.search(title)
+            or _GUIDE.search(title) or _PARODY.search(title)):
+        return False
+    if _ACTIVE_CHANGE.search(title):
+        return True
+    passive = _PASSIVE_CHANGE.search(title)
+    return bool(passive and (passive["maker"] or _NAMED_MODEL.search(passive["object"])))
+
+
 # --- what to suppress -------------------------------------------------------- #
 NOISE_PATTERNS = (
     (re.compile(r"\berid\b|реклама|рекламн|advertis|sponsored|партн[её]рский материал", re.I), 4.0),

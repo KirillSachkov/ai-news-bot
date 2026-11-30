@@ -413,7 +413,7 @@ class Store:
         """
         if order == "fresh":
             sql = ("SELECT * FROM items WHERE status='pending' "
-                   "ORDER BY COALESCE(json_extract(extra, '$.freshness_at'),discovered) DESC LIMIT ?")
+                   "ORDER BY COALESCE(json_extract(extra, '$.freshness_at'),discovered) DESC, nid DESC LIMIT ?")
         else:
             sql = ("SELECT * FROM items WHERE status='pending' "
                    "ORDER BY score DESC, discovered DESC LIMIT ?")
@@ -862,7 +862,7 @@ class Store:
                 UPDATE OR IGNORE items SET uid=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
                                            status='pending',score=0
                 WHERE nid=? AND """ + eligible, (item["uid"], item["source"], item.get("source_group"), item["title"],
-                  item["summary"], item["published"], json.dumps(item.get("extra") or {}), nid))
+                  item.get("summary") or "", item["published"], json.dumps(item.get("extra") or {}), nid))
             if updated.rowcount:
                 # A previously judged HN headline has different evidence; its
                 # verdict and repeat checks must not mask the publisher's copy.

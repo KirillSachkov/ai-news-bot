@@ -787,6 +787,63 @@
       "weight": 2.5
     },
     {
+      "name": "cyberscoop",
+      "type": "rss",
+      "group": "media",
+      "weight": 1.3,
+      "url": "https://cyberscoop.com/feed/",
+      "limit": 15,
+      "editorial_fallback": true,
+      "freshness_hours": 48
+    },
+    {
+      "name": "quanta_math",
+      "type": "rss",
+      "group": "media",
+      "weight": 1.3,
+      "url": "https://www.quantamagazine.org/mathematics/feed/",
+      "limit": 15,
+      "editorial_fallback": true,
+      "freshness_hours": 48
+    },
+    {
+      "name": "microsoft_security",
+      "type": "rss",
+      "group": "security_vendor",
+      "weight": 1.3,
+      "url": "https://www.microsoft.com/en-us/security/blog/feed/",
+      "limit": 15,
+      "editorial_fallback": true,
+      "freshness_hours": 48
+    },
+    {
+      "name": "hn_cryptography",
+      "type": "hn_topic",
+      "query": "cryptography",
+      "group": "community",
+      "weight": 1.1,
+      "limit": 30,
+      "freshness_hours": 48
+    },
+    {
+      "name": "hn_proof",
+      "type": "hn_topic",
+      "query": "conjecture",
+      "group": "community",
+      "weight": 1.1,
+      "limit": 30,
+      "freshness_hours": 48
+    },
+    {
+      "name": "hn_incidents",
+      "type": "hn_topic",
+      "query": "data breach",
+      "group": "community",
+      "weight": 1.1,
+      "limit": 30,
+      "freshness_hours": 48
+    },
+    {
       "name": "hn_new",
       "type": "hn_new",
       "group": "community",

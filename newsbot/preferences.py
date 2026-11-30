@@ -3,6 +3,9 @@ import json
 import re
 
 TOPICS = {
+    "криптограф": ("криптограф", "cryptograph", "encryption", "шифрован"),
+    "математ": ("математ", "mathematic", "conjecture", "theorem", "теорем", "гипотез"),
+    "взлом": ("взлом", "data breach", "supply chain compromise", "кибератак", "ransomware"),
     "инвест": ("инвест", "раунд", "funding", "investment", "valuation"),
     "лимит": ("лимит", "quota", "rate limit", "usage limit", "allowance"),
     "подпис": ("подпис", "subscription", "pricing", "billing", "тариф"),

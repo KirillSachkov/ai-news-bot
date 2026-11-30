@@ -7,6 +7,8 @@ import json
 import re
 from urllib.parse import urlsplit
 
+from .score import event_topic, uncertain_event
+
 VERDICT_LABEL = {"good": "✅ Полезно", "bad": "❌ Не то", "known":"Уже знал", "offtopic":"Не моя тема", "vague":"Мало фактов", "ad":"Реклама", "repeat":"Повтор"}
 
 
@@ -48,6 +50,16 @@ def fallback_copy(item):
     if any("а" <= c.lower() <= "я" for c in title):
         return title, item.get("summary") or ""
     source = item.get("source") or "источник"
+    topic = event_topic(item)
+    if topic and item.get("summary"):
+        # A degraded digest quotes the reporting outlet itself. Preserve the
+        # original caveat and avoid machine-invented details or translations.
+        label = {"cryptography":"Криптография", "mathematics":"Математика",
+                 "security":"Информационная безопасность"}[topic]
+        outlet = urlsplit(item.get("url") or "").hostname or source
+        summary = short_description(item["summary"])
+        if summary != "Подробности можно прочитать в источнике.":
+            return title, "%s · %s. %s" % (label, outlet, summary)
     if source.endswith("_status"):
         return "Обновление статуса сервиса", "Оператор сообщил об изменении: «%s»." % title
     if source.endswith(("_releases", "_cli", "_changelog")) or source in ("gh_claude_code","codex_product","t3_code"):
@@ -105,6 +117,8 @@ def item_card(item, verdict=None, breaking=False):
         lines.append(esc(body))
     if (item.get("extra") or {}).get("summary_truncated"):
         lines.append("<i>В источнике доступно сокращённое описание.</i>")
+    if uncertain_event(item):
+        lines.append("<i>Обсуждаемая версия требует независимого подтверждения.</i>")
     link = source_link(item.get("url"))
     if link:
         lines.append(link)

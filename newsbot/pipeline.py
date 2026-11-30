@@ -608,26 +608,49 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
         scored.append(row)
     scored.sort(key=lambda r: r["score"], reverse=True)
     failures = judge_failures(store)
-    # A bounded share of the existing allowance protects new practical work
-    # from headline keyword counts. Suppressed ads/off-topic items still fail
-    # the normal floor. No extra model calls are added.
-    practical = [r for r in scored if index.get(r["source"], {}).get("editorial_lane") == "practical"
-                 and r["score"] >= float(cfg.get("practical_min_heuristic", 2.5))
-                 and needs_judgement(get_verdict(store, r["nid"]), llm)
-                 and failures.get(r["nid"], 0) < max_failures]
-    quota = min(max_llm, int(cfg.get("practical_llm_slots", 3)))
-    preferred = practical[:quota]
-    ids = {r["nid"] for r in preferred}
-    scored = preferred + [r for r in scored if r["nid"] not in ids]
+    # Some cycles can afford only one judgement. Rotate the first slot across
+    # subjects, practical work and the overall ranking after successful calls.
+    eligible = [r for r in scored if needs_judgement(get_verdict(store, r["nid"]), llm)
+                and failures.get(r["nid"], 0) < max_failures]
+    floor = float(cfg.get("practical_min_heuristic", 2.5))
+    practical = [r for r in eligible if r["score"] >= floor and
+                 index.get(r["source"], {}).get("editorial_lane") == "practical"]
+    events = [r for r in eligible if r["score"] >= floor and scoring.event_topic(r)
+              and priority(user_rules, r) != "less"]
+    general = [r for r in eligible if r["score"] >= llm_floor]
+    # Different URLs may cover one story; spend protected slots on distinct events.
+    event_slots = []
+    stories = set()
+    for row in events:
+        story = row.get("story_id") or row["uid"]
+        if story not in stories:
+            event_slots.append(row)
+            stories.add(story)
+    lanes = [event_slots[:int(cfg.get("event_llm_slots", 2))],
+             practical[:int(cfg.get("practical_llm_slots", 3))], general]
+    turn = int(store.kv_get("editor_shortlist_turn", "0")) % len(lanes)
+    ordered = []
+    ids = set()
+    while any(lanes):
+        for lane in lanes[turn:] + lanes[:turn]:
+            while lane and lane[0]["nid"] in ids:
+                lane.pop(0)
+            if lane:
+                row = lane.pop(0)
+                ordered.append(row)
+                ids.add(row["nid"])
 
     if llm is not None and llm.enabled:
         failures = judge_failures(store)
         api_errors_in_a_row = 0
-        for row in scored:
+        # Repeat decisions also use the paced allowance. A ready candidate
+        # must get a chance to clear delivery before a backlog spends it.
+        repeat_calls = 0
+        if cfg.get("editor_pacing_burst") and recent_sent(store, cfg):
+            repeat_calls = check_repeats(store, sources, cfg, llm, limit=1)
+        for row in ordered:
             if llm_used >= max_llm:
                 break
-            if row["score"] < llm_floor and row["nid"] not in ids:
-                continue
             verdict = get_verdict(store, row["nid"])
             if needs_judgement(verdict, llm):
                 if failures.get(row["nid"], 0) >= max_failures:
@@ -647,6 +670,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                         store.kv_set("editor_unavailable_at", utc_now())
                     if verbose:
                         print("  [!] llm failed for nid=%s: %s" % (row["nid"], exc))
+                    if str(exc) == "editor budget exhausted":
+                        break
                     if is_item_fault(exc):
                         note_judge_failure(store, row["nid"], exc)
                         continue
@@ -661,12 +686,15 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                     if store.kv_get("editor_unavailable_at"):
                         store.kv_set("editor_unavailable_at", "")
                     set_verdict(store, row["nid"], verdict)
+                    turn = (turn + 1) % len(lanes)
+                    store.kv_set("editor_shortlist_turn", str(turn))
             if verdict:
                 judged += 1
             time.sleep(float(cfg.get("llm_delay_seconds", 0.3)))
         remaining = float(cfg.get("llm_cycle_budget_seconds", 35))-(time.monotonic()-started)
         repeat_cfg = dict(cfg, llm_cycle_budget_seconds=max(0, remaining))
-        repeat_calls = check_repeats(store, sources, repeat_cfg, llm)
+        repeat_limit = max(0, int(cfg.get("llm_repeat_checks_per_cycle", 6)) - repeat_calls)
+        repeat_calls += check_repeats(store, sources, repeat_cfg, llm, limit=repeat_limit)
     else:
         repeat_calls = 0
         if verbose:
@@ -865,7 +893,12 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         source_cfg = index.get(row["source"], {})
         trusted = bool(source_cfg.get("official")) and not restricted(row, cfg)
         template = trusted and (row.get("extra") or {}).get("price_change")
-        fallback = trusted and (template or (cfg.get("official_fallback") and degraded
+        publisher_digest = (digest and degraded and cfg.get("official_fallback") and not verdict
+                            and source_cfg.get("type") == "rss" and source_cfg.get("editorial_fallback")
+                            and scoring.event_topic(row) and row.get("summary")
+                            and row.get("score", 0) >= float(cfg.get("practical_min_heuristic", 2.5))
+                            and freshness_age(row) is not None and priority(user_rules, row) != "less")
+        fallback = publisher_digest or trusted and (template or (cfg.get("official_fallback") and degraded
                                 and row.get("score", 0) >= min_score))
         if require_verdict and unseen and not fallback:
             # The editor has not seen it yet, or saw it under an older profile:
@@ -881,7 +914,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         base = base_score(row, store, cfg, verdict=verdict)
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
         mode = priority(user_rules, row)
-        if template:
+        if template or publisher_digest:
             value = max(value, min_score)
         if value < min_score:
             reasons["below_threshold"] += 1
@@ -905,7 +938,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         breaking = is_breaking_now(value, base, row, cfg, weights, stats, age, verdict)
         if (template or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True
-        if mode in ("less", "digest"):
+        if mode in ("less", "digest") or scoring.uncertain_event(row) or publisher_digest:
             breaking = False
         candidates.append((value, breaking, row, verdict))
     candidates.sort(key=lambda entry: (entry[0], entry[2].get("discovered") or ""),

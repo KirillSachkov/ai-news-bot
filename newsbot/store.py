@@ -468,7 +468,7 @@ class Store:
                             (json.dumps({"ids": [nid], "day": batch["day"]}),))
             return self.item(nid), batch["silent"]
 
-    def finish_digest(self, delivered, stale=False):
+    def finish_digest(self, delivered, discard=None):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             raw = self.kv_get("digest_inflight")
@@ -482,15 +482,15 @@ class Store:
             stamp = utc_now()
             for nid in attempt["ids"]:
                 if not delivered:
-                    if stale or not batch:
+                    if discard or not batch:
                         self.db.execute("UPDATE items SET status=? WHERE nid=?",
-                                        ("stale" if stale else "pending", nid))
+                                        (discard or "pending", nid))
                     continue
                 self.db.execute("UPDATE items SET status='sent',sent_at=? WHERE nid=?", (stamp,nid))
                 self.db.execute("INSERT INTO sends(ts,nid,kind) VALUES (?,?,'digest')",(stamp,nid))
                 self.db.execute("UPDATE stories SET sent_nid=?,sent_at=? WHERE story_id="
                                 "(SELECT story_id FROM items WHERE nid=?) AND sent_nid IS NULL",(nid,stamp,nid))
-            if batch and (delivered or stale):
+            if batch and (delivered or discard):
                 batch["ids"].pop(0)
                 batch["silent"] = batch["silent"] or delivered
                 if batch["ids"]:

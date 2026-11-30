@@ -189,7 +189,7 @@ class Runner:
             chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True)
             if not self.store.reserve_digest([row for _, _, row in chosen], day):
                 return 0
-        from .telegram import RejectedMessage
+        from .telegram import InvalidCard, RejectedMessage
         sent = 0
         while True:
             claim = self.store.claim_digest_card()
@@ -197,12 +197,16 @@ class Runner:
                 return sent
             row, silent = claim
             if pipeline.too_old_to_send(row, self.cfg):
-                self.store.finish_digest(False, stale=True)
+                self.store.finish_digest(False, discard="stale")
                 continue
             try:
                 self.tg.send_message(self.chat_id, render.item_card(
                     row, verdict=pipeline.get_verdict(self.store, row["nid"])),
                     keyboard=render.feedback_keyboard(row["nid"]), silent=silent)
+            except InvalidCard as exc:
+                self.store.finish_digest(False, discard="rejected")
+                self.log("invalid digest card nid=%s: %s" % (row["nid"], exc))
+                continue
             except RejectedMessage:
                 self.store.finish_digest(False)
                 raise

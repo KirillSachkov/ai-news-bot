@@ -306,8 +306,7 @@ class ReferenceChannelTest(StoreCase):
 
         chosen = self.select()
         self.assertEqual([row["nid"] for _, _, row in chosen], [nid])
-        card = render.item_card(chosen[0][2], verdict=pipeline.get_verdict(self.store, nid),
-                                story=story)
+        card = render.item_card(chosen[0][2], verdict=pipeline.get_verdict(self.store, nid))
         self.assertNotIn("@codecamp", card)
 
     def test_reference_confirmation_opens_the_breaking_lane_for_a_strong_item(self):
@@ -329,8 +328,7 @@ class CardTest(unittest.TestCase):
                    "reason": "бесплатная замена платному софту",
                    "title_ru": "Нашли опенсорсный рекордер экрана",
                    "summary_ru": "Recordly умеет автозум на курсор."}
-        card = render.item_card(self.item, verdict=verdict,
-                                story={"sources": 2, "groups": 2, "reference": ["codecamp"]})
+        card = render.item_card(self.item, verdict=verdict)
         self.assertEqual(card, '<b>Нашли опенсорсный рекордер экрана</b>\n\n'
                          'Recordly умеет автозум на курсор.\n\n'
                          '<a href="https://github.com/example/recordly">GitHub · example/recordly</a>')
@@ -376,7 +374,7 @@ class EditorTest(unittest.TestCase):
         self.assertEqual(verdict["summary_ru"], "Главное:\n- пункт")
         self.assertEqual(verdict["title_ru"], "")
         self.assertIsInstance(verdict["event"], str)
-        self.assertIn("Главное:", render.item_card({"title": "t"}, verdict=verdict))
+        self.assertNotIn("- пункт", render.item_card({"title": "t"}, verdict=verdict))
 
     def test_judge_is_told_today_and_how_to_treat_old_events(self):
         # A rising repository is "found" today even when its story is days old:

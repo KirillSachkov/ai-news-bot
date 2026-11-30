@@ -246,3 +246,48 @@ class CardBatchRecovery(StoreCase):
         self.assertEqual(tg.messages,[])
         self.assertEqual(tg.edits[-1][0][-1],{"inline_keyboard":sections[1:]})
         self.assertEqual(self.store.item(nids[0])["feedback"],"bad")
+
+    def test_explicit_invalid_message_does_not_block_following_cards(self):
+        from newsbot.runner import Runner
+        from newsbot.telegram import InvalidCard
+        from test_audit import Transport
+        from test_editorial import CFG, judged
+        self.store.kv_set("chat_id", 1)
+        for t in ("Large language models", "Editor plugins", "Memory compression"):
+            self.add(t, verdict=judged(8,t))
+        tg = Transport()
+        send = tg.send_message
+        rejected = []
+        def reject_second(*args, **kwargs):
+            if len(tg.messages) == 1 and not rejected:
+                rejected.append(True)
+                raise InvalidCard("invalid message payload")
+            return send(*args, **kwargs)
+        tg.send_message = reject_second
+        runner = Runner(tg,self.store,[],dict(CFG,digest_mode=True))
+        self.assertEqual(runner.send_digest("2026-11-30"),2)
+        self.assertEqual(len(tg.messages),2)
+        self.assertTrue(tg.messages[1][2]["silent"])
+        self.assertFalse(self.store.kv_get("digest_queue"))
+        self.assertEqual(self.store.db.execute(
+            "SELECT count(*) FROM items WHERE status='rejected'").fetchone()[0],1)
+
+    def test_missing_link_is_rejected_before_digest_quota(self):
+        from newsbot.runner import Runner
+        from test_audit import Transport
+        from test_editorial import CFG, judged
+        self.store.kv_set("chat_id",1)
+        bad = self.add("Alpha model",verdict=judged(9))
+        self.store.set_url(bad,"")
+        self.add("Beta tools",verdict=judged(8))
+        tg = Transport()
+        self.assertEqual(Runner(tg,self.store,[],dict(CFG,digest_mode=True,digest_items=1)).send_digest(),1)
+        self.assertIn("Beta tools",tg.messages[0][1])
+
+    def test_title_only_and_truncated_russian_sources_have_finished_copy(self):
+        from newsbot import render
+        for summary in ("", "Незаконченный фрагмент...", "Незаконченный фрагмент"):
+            card = render.item_card({"title":"Обновление агента", "summary":summary,
+                                     "url":"https://example.com/one"})
+            self.assertIn("Подробности можно прочитать в источнике.",card)
+            self.assertNotIn("фрагмент",card)

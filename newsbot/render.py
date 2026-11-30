@@ -49,10 +49,10 @@ def fallback_copy(item):
         return title, item.get("summary") or ""
     source = item.get("source") or "источник"
     if source.endswith("_status"):
-        return "Обновление статуса сервиса", "Сообщение оператора: " + title
+        return "Обновление статуса сервиса", "Оператор сообщил об изменении: «%s»." % title
     if source.endswith(("_releases", "_cli", "_changelog")) or source in ("gh_claude_code","codex_product","t3_code"):
-        return "Изменение продукта", "Разработчик опубликовал обновление: " + title
-    return "Новый материал", "Заголовок первоисточника: " + title
+        return "Изменение продукта", "Разработчик опубликовал обновление «%s»." % title
+    return "Новый материал", "Материал опубликован под названием «%s»." % title
 
 
 def source_link(url):
@@ -82,18 +82,18 @@ def short_description(text):
     sentences = re.split(r'(?<=[.!?])\s+(?=[А-ЯЁA-Z0-9«"])', text)
     selected = []
     for sentence in sentences[:2]:
-        if selected and (len(" ".join(selected + [sentence])) > 420 or
-                         not sentence.endswith((".", "!", "?", "»", "”", '"'))):
+        if sentence.endswith(("...", "…")) or not sentence.rstrip('»”"').endswith((".", "!", "?")):
+            break
+        if selected and len(" ".join(selected + [sentence])) > 250:
             break
         selected.append(sentence)
     result = " ".join(selected)
-    # A malformed source can supply a very long single line with no sentences.
-    if len(result) > 1600:
-        return "Подробности опубликованы в источнике."
+    if not result or len(result) > 600:
+        return "Подробности можно прочитать в источнике."
     return result
 
 
-def item_card(item, verdict=None, breaking=False, reason=None, story=None):
+def item_card(item, verdict=None, breaking=False):
     verdict = verdict or {}
     fallback_title, fallback_body = fallback_copy(item)
     title = " ".join((verdict.get("title_ru") or fallback_title).split())

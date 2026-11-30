@@ -23,6 +23,10 @@ class RejectedMessage(TelegramError):
     """Telegram explicitly rejected a request; no message was delivered."""
 
 
+class InvalidCard(RejectedMessage):
+    """Telegram rejected the message payload with HTTP 400."""
+
+
 class Telegram:
     def __init__(self, token, timeout=35):
         if not token:
@@ -51,6 +55,8 @@ class Telegram:
                 except Exception:
                     pass
                 last_error = "HTTP %s %s" % (exc.code, detail)
+                if method == "sendMessage" and exc.code == 400:
+                    raise InvalidCard("%s: %s" % (method, last_error))
                 if method == "sendMessage" and 400 <= exc.code < 500 and exc.code != 429:
                     raise RejectedMessage("%s: %s" % (method, last_error))
                 if method == "sendMessage" and exc.code >= 500:

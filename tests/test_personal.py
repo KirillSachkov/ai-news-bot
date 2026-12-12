@@ -60,7 +60,9 @@ class DigestContract(StoreCase):
         self.assertEqual([m[2]["silent"] for m in tg.messages], [False, True])
         for _, text, options in tg.messages:
             self.assertTrue(text.startswith("<b>"))
-            self.assertEqual(len(options["keyboard"]["inline_keyboard"]), 1)
+            votes, save = options["keyboard"]["inline_keyboard"]
+            self.assertEqual(len(votes), 3)
+            self.assertEqual(save[0]["text"], "Напишу пост")
             self.assertIn("\n\n", text)
         self.assertNotEqual(tg.messages[0][2]["keyboard"], tg.messages[1][2]["keyboard"])
         self.assertEqual(runner.send_digest(),0)

@@ -8,6 +8,7 @@ import re
 from urllib.parse import urlsplit
 
 from .score import uncertain_event
+from . import metrics
 
 VERDICT_LABEL = {"good": "✅ Полезно", "bad": "❌ Не то", "known":"Уже знал", "offtopic":"Не моя тема", "vague":"Мало фактов", "ad":"Реклама", "repeat":"Повтор"}
 
@@ -134,6 +135,10 @@ def article_copy(item, verdict=None):
                 paragraphs.append(" ".join(sentences))
         if uncertain and _CLAIM.search(title) and not _TENTATIVE.search(title):
             return None
+    announcement = (item.get("extra") or {}).get("announcement")
+    if not verdict and announcement and not uncertain:
+        title, paragraph = announcement
+        paragraphs = [paragraph]
     if not paragraphs:
         fallback = source_copy(item, uncertain)
         if not fallback:
@@ -156,11 +161,16 @@ def item_card(item, verdict=None, breaking=False):
     return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), "Источник · " + link])
 
 
-def feedback_keyboard(nid):
-    return {"inline_keyboard": [[
+def save_button(nid, prefix=""):
+    return {"text":prefix + "Напишу пост", "callback_data":"save|%s" % nid}
+
+
+def feedback_keyboard(nid, rated=False):
+    votes = [
         {"text": label, "callback_data": "fb|%s|%s" % (code, nid)}
         for code, label in (("g", "👍 Полезно"), ("b", "👎 Мимо"), ("k", "Уже знал"))
-    ]]}
+    ]
+    return {"inline_keyboard": ([] if rated else [votes]) + [[save_button(nid)]]}
 
 
 def remaining_keyboard(markup, nid):
@@ -178,7 +188,7 @@ def remaining_keyboard(markup, nid):
 
 
 def coverage(store):
-    lines = ["<b>Покрытие за 7 дней</b>", "Источник · найдено · доставлено · полезно · уже знал"]
+    lines = ["<b>Покрытие за 7 дней</b>", "Источник · сюжеты · доставлены любым источником · полезно · уже знал · сохранено"]
     from datetime import date, datetime, timedelta, timezone
     events = store.control_results()
     on_time = 0
@@ -192,12 +202,9 @@ def coverage(store):
             misses.append("· %s %s — %s" % (esc(event["reference"]),esc_clip(event["url"],220),stage))
     lines.insert(1, "Контрольные сюжеты, доставлены раньше или в тот же день: %s/%s" % (on_time,len(events)))
     lines[2:2] = misses[:10]
-    rows = store.db.execute("""
-        SELECT source, count(*) n, sum(status='sent') delivered,
-               sum(feedback='good') good, sum(feedback='known') late
-          FROM items WHERE julianday(discovered) >= julianday('now','-7 days')
-          GROUP BY source ORDER BY delivered DESC,n DESC LIMIT 30""")
-    lines.extend("%s · %s · %s · %s · %s" % (esc(r[0]),r[1],r[2],r[3] or 0,r[4] or 0) for r in rows)
+    lines.insert(1, metrics.timing(store, detail=True))
+    for row in metrics.source_events(store):
+        lines.append(" · ".join([esc(row[0]), *map(str, row[1:])]))
     return "\n".join(lines)
 
 
@@ -230,6 +237,7 @@ def status_text(store, cfg, chat_id=None, fast=None, sources=None):
         "свежесть: не старше %s ч, повторы ловлю за %s ч" % (
             cfg.get("max_age_hours"), cfg.get("dedup_window_hours")),
     ]
+    lines.append(metrics.timing(store))
     if fast is not None:
         lines.append("опрос: %s источников каждые %s с, остальные каждые %s с" % (
             fast, cfg.get("fast_interval_seconds"), cfg.get("fetch_interval_seconds")))

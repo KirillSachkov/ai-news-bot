@@ -111,6 +111,24 @@ CREATE TABLE IF NOT EXISTS story_items (
 );
 CREATE INDEX IF NOT EXISTS idx_story_items_nid ON story_items(nid);
 
+CREATE TABLE IF NOT EXISTS confirmations (
+    nid INTEGER PRIMARY KEY, source TEXT NOT NULL, published TEXT NOT NULL, observed TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_confirmation_time ON confirmations(observed);
+
+CREATE TABLE IF NOT EXISTS article_redirects (
+    curl TEXT PRIMARY KEY, nid INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INTEGER PRIMARY KEY, curl TEXT UNIQUE NOT NULL, snapshot TEXT NOT NULL, saved_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ideas (
+    id INTEGER PRIMARY KEY, curl TEXT UNIQUE NOT NULL, source TEXT, source_group TEXT,
+    title TEXT, url TEXT, published TEXT, discovered TEXT, summary TEXT, featured INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ideas_featured ON ideas(featured,published);
+CREATE INDEX IF NOT EXISTS idx_ideas_date ON ideas(published);
+
 CREATE TABLE IF NOT EXISTS control_events (
     url TEXT PRIMARY KEY, day TEXT NOT NULL, reference TEXT NOT NULL
 );
@@ -129,7 +147,12 @@ CREATE TABLE IF NOT EXISTS collection_runs (
 
 # Columns added after the first release; SQLite has no "ADD COLUMN IF NOT
 # EXISTS", so they are applied one by one and duplicates are ignored.
+FEED_TIME = "coalesce(CASE WHEN json_valid(extra) THEN json_extract(extra,'$.freshness_at') END, discovered)"
 MIGRATIONS = (
+    "CREATE INDEX IF NOT EXISTS idx_feed_time ON items(%s)" % FEED_TIME,
+    "ALTER TABLE bookmarks ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE items ADD COLUMN ready_at TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_items_url ON items(url)",
     "ALTER TABLE items ADD COLUMN curl TEXT",
     "ALTER TABLE items ADD COLUMN story_id INTEGER",
     "CREATE INDEX IF NOT EXISTS idx_items_curl ON items(curl)",
@@ -165,8 +188,28 @@ def decode_extra(row):
 
 
 def outlet_name(source):
+    if source == "github_facebookresearch":
+        return "meta_engineering"
+    if source in ("openai_listing", "openai_cookbook", "github_openai",
+                  "codex_product", "codex_releases", "openai_status"):
+        return "openai_news"
+    if source in ("claude_articles", "claude_changelog", "claude_dev",
+                  "anthropic_engineering", "anthropic_skills", "gh_claude_code",
+                  "anthropic_status", "claude_prices"):
+        return "anthropic_news"
+    if source in ("gemini_app", "gemini_cli", "deepmind_blog"):
+        return "google_ai_blog"
     # HN search queries, front page and Show HN are views of the same outlet.
     return "hacker_news" if source and source.startswith("hn_") else source
+
+
+def outlet_group(source, group):
+    # A lab's project, changelog and newsroom feeds carry one publisher vote.
+    if outlet_name(source) == "meta_engineering":
+        return "analysis"
+    if outlet_name(source) in ("openai_news", "anthropic_news", "google_ai_blog"):
+        return "ai_lab"
+    return group
 
 
 def canonical_url(url):
@@ -188,6 +231,20 @@ def canonical_url(url):
         return urlunsplit((scheme, netloc, path, urlencode(query), ""))
     except Exception:
         return url
+
+
+def publication_stamp(row):
+    stamp = row["published"]
+    if (row.get("extra") or {}).get("date_precision") == "day":
+        return stamp[:10]
+    return stamp
+
+
+def bookmark_key(row):
+    # A price page can report multiple distinct changes in one observation.
+    if row.get("source_group") == "pricing" and row.get("nid"):
+        return "price:%d" % row["nid"]
+    return canonical_url(row["url"])
 
 
 def title_key(title):
@@ -269,6 +326,7 @@ class Store:
         # from blocking the writer, and the busy timeout absorbs the rest.
         self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("outlet_group", 2, outlet_group, deterministic=True)
         self.db.create_function("outlet", 1, outlet_name, deterministic=True)
         self._lock = threading.RLock()
         try:
@@ -326,10 +384,23 @@ class Store:
         without persisting the result the buttons rebuilt later (after a rating)
         would point back at the opaque redirect.
         """
-        with self._lock:
-            self.db.execute("UPDATE items SET url=?, curl=? WHERE nid=?",
-                            (url, canonical_url(url), nid))
-            self.db.commit()
+        with self._lock, self.db:
+            row = self.item(nid)
+            if not row:
+                return
+            self.db.execute("UPDATE items SET url=?, curl=? WHERE nid=?", (url, canonical_url(url), nid))
+            old = bookmark_key(row)
+            new = bookmark_key(dict(row, url=url))
+            if old and new and old != new:
+                self.db.execute("INSERT OR REPLACE INTO article_redirects VALUES (?,?)", (old, nid))
+                self.db.execute("""
+                    UPDATE OR IGNORE bookmarks SET curl=?,snapshot=json_set(snapshot,'$.url',?)
+                    WHERE curl=?
+                """, (new, url, old))
+                # Both the redirect and the publisher URL may already be saved.
+                self.db.execute("""UPDATE bookmarks SET hidden=0 WHERE curl=?
+                                AND EXISTS(SELECT 1 FROM bookmarks WHERE curl=? AND hidden=0)""", (new, old))
+                self.db.execute("UPDATE bookmarks SET hidden=1 WHERE curl=?", (old,))
 
     def exists(self, uid):
         row = self.db.execute("SELECT 1 FROM items WHERE uid=?", (uid,)).fetchone()
@@ -411,7 +482,11 @@ class Store:
         ranking by score buries them behind everything already scored and, on a
         long queue, they would never be looked at at all.
         """
-        if order == "fresh":
+        if order == "announcements":
+            sql = ("SELECT * FROM items WHERE status='pending' "
+                   "AND json_extract(extra, '$.announcement') IS NOT NULL "
+                   "ORDER BY discovered DESC, nid DESC LIMIT ?")
+        elif order == "fresh":
             sql = ("SELECT * FROM items WHERE status='pending' "
                    "ORDER BY COALESCE(json_extract(extra, '$.freshness_at'),discovered) DESC, nid DESC LIMIT ?")
         else:
@@ -689,7 +764,27 @@ class Store:
         self.db.commit()
 
     # ---------------------------------------------------------------- weights
+    def save_for_post(self, row, adjustments):
+        with self.db:
+            added = self.db.execute("INSERT OR IGNORE INTO bookmarks(curl,snapshot,saved_at) VALUES (?,?,?)",
+                                    (bookmark_key(row), json.dumps(row), utc_now()))
+            if not added.rowcount:
+                restored = self.db.execute("UPDATE bookmarks SET hidden=0 WHERE curl=? AND hidden=1",
+                                           (bookmark_key(row),))
+                return bool(restored.rowcount)
+            for kind, key, delta in adjustments:
+                self._adjust_weight(kind, key, delta)
+            return True
+
+    def remove_bookmark(self, key):
+        with self.db:
+            self.db.execute("UPDATE bookmarks SET hidden=1 WHERE id=?", (key,))
+
     def bump_weight(self, kind, key, delta, cap=3.0):
+        with self.db:
+            self._adjust_weight(kind, key, delta, cap)
+
+    def _adjust_weight(self, kind, key, delta, cap=3.0):
         if not key:
             return
         row = self.db.execute(
@@ -705,7 +800,6 @@ class Store:
             "ON CONFLICT(kind, key) DO UPDATE SET value=excluded.value, n=excluded.n",
             (kind, key, value, n + 1),
         )
-        self.db.commit()
 
     def weights(self):
         out = {}
@@ -779,9 +873,13 @@ class Store:
         """
         # Title plus the opening of the summary: a full abstract adds dozens
         # of generic technical words that drown the identifying names.
+        from .events import identity
+        event = identity({"title": title, "summary": summary})
         entities = entity_tokens(title, (summary or "")[:300])
         signature = " ".join(sorted(
             w for w in re.findall(r"[a-zа-яё0-9]{3,}", (title or "").lower())))
+        if event:
+            signature = "@" + event
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(minutes=window_minutes)).isoformat(timespec="seconds")
 
@@ -793,6 +891,11 @@ class Store:
 
             best_id, best_rank = None, 0.0
             for row in rows:
+                if event or (row["signature"] or "").startswith("@"):
+                    if signature == row["signature"]:
+                        best_id = row["story_id"]
+                        break
+                    continue
                 try:
                     core = set(json.loads(row["entities"] or "[]"))
                 except ValueError:
@@ -859,7 +962,7 @@ class Store:
             return {"sources": 0, "groups": 0, "sent_nid": None, "first_seen": None}
         row = self.db.execute(
             """SELECT count(DISTINCT outlet(source)) s,count(DISTINCT grp) g FROM (
-                SELECT source,grp FROM story_items WHERE story_id=?
+                SELECT source,outlet_group(source,grp) AS grp FROM story_items WHERE story_id=?
                 UNION ALL SELECT h.source,NULL FROM sightings h JOIN items i ON h.nid=i.nid WHERE i.story_id=?
             )""", (story_id,story_id)).fetchone()
         head = self.db.execute(
@@ -872,29 +975,53 @@ class Store:
             "first_seen": head["first_seen"] if head else None,
         }
 
-    def adopt_publisher_copy(self, item):
-        """Prefer the publisher's dated text to a pending community submission of its URL."""
+    def adopt_publisher_copy(self, item, window_minutes=360, *, confirmed=False):
+        """Prefer confirmed announcements over weak copies, and publisher text over tips."""
         canonical = canonical_url(item.get("url"))
         if not canonical or not item.get("published"):
             return
         with self._lock, self.db:
-            eligible = """source_group='community' AND sent_at IS NULL AND feedback IS NULL
-                          AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""
-            row = self.db.execute("SELECT nid FROM items WHERE curl=? AND " + eligible,
+            eligible = "sent_at IS NULL AND feedback IS NULL "
+            if confirmed:
+                eligible += "AND status IN ('pending','rejected') AND NOT EXISTS (SELECT 1 FROM confirmations c WHERE c.nid=items.nid)"
+            else:
+                eligible += """AND source_group='community'
+                               AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""
+            row = self.db.execute("SELECT nid,source FROM items WHERE curl=? AND " + eligible,
                                   (canonical,)).fetchone()
             if not row:
                 return
             nid = row["nid"]
             updated = self.db.execute("""
-                UPDATE OR IGNORE items SET uid=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
-                                           status='pending',score=0
-                WHERE nid=? AND """ + eligible, (item["uid"], item["source"], item.get("source_group"), item["title"],
+                UPDATE OR IGNORE items SET uid=?,url=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
+                                           status='pending',score=0,ready_at=NULL
+                WHERE nid=? AND """ + eligible, (item["uid"], item["url"], item["source"], item.get("source_group"), item["title"],
                   item.get("summary") or "", item["published"], json.dumps(item.get("extra") or {}), nid))
             if updated.rowcount:
-                # A previously judged HN headline has different evidence; its
+                # A previously judged headline has different evidence; its
                 # verdict and repeat checks must not mask the publisher's copy.
                 for table in ("verdicts", "dedup_checks", "judge_failures", "repeat_failures"):
                     self.db.execute("DELETE FROM " + table + " WHERE nid=?", (nid,))
+
+                self.db.execute("INSERT OR IGNORE INTO sightings VALUES (?,?,?)", (nid, row["source"], utc_now()))
+                self.db.execute("DELETE FROM story_items WHERE nid=?", (nid,))
+                self.assign_story(nid, item["title"], item.get("summary"), item["source"],
+                                  item.get("source_group"), window_minutes=window_minutes)
+
+    def confirm(self, item):
+        with self.db:
+            self.db.execute("""
+                INSERT OR IGNORE INTO confirmations(nid,source,published,observed)
+                SELECT nid,?,?,? FROM items WHERE curl=? OR uid=? ORDER BY nid LIMIT 1
+            """, (item["source"], publication_stamp(item), utc_now(), canonical_url(item["url"]), item["uid"]))
+
+    def record_ready(self, rows):
+        ids = [row["nid"] for row in rows if not row.get("ready_at")]
+        if ids:
+            stamp = utc_now()
+            with self.db:
+                self.db.executemany("UPDATE items SET ready_at=? WHERE nid=? AND ready_at IS NULL",
+                                    [(stamp, nid) for nid in ids])
 
     def record_sighting(self, item, source):
         canonical = canonical_url(item.get("url"))
@@ -931,7 +1058,7 @@ class Store:
         if not story_id:
             return []
         rows = self.db.execute(
-            "SELECT DISTINCT source, grp FROM story_items WHERE story_id=?",
+            "SELECT DISTINCT source, outlet_group(source,grp) AS grp FROM story_items WHERE story_id=?",
             (story_id,)).fetchall()
         return [(r["source"], r["grp"]) for r in rows]
 

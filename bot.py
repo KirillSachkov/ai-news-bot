@@ -307,9 +307,19 @@ def cmd_run(args):
     runner = Runner(tg, store, sources, cfg, llm=llm, verbose=not args.quiet)
     try:
         runner.tg.set_commands([
+            ("feed", "Все новости и мои темы"),
+            ("ideas", "Идеи для постов"),
+            ("saved", "Сохранённые материалы"),
             ("digest", "Получить подборку"),
+            ("last", "Последние карточки"),
             ("profile", "Мои интересы"),
             ("settings", "Время и частота"),
+            ("pause", "Пауза"),
+            ("mute", "Тишина на два часа"),
+            ("resume", "Возобновить доставку"),
+            ("coverage", "Охват и скорость"),
+            ("status", "Состояние доставки"),
+            ("sources", "Источники"),
             ("help", "Как работает бот"),
         ])
     except TelegramError:

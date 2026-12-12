@@ -18,21 +18,34 @@ intervals could produce "tell me the moment it happens".
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import traceback
 import queue
 from datetime import datetime, timedelta, timezone
 
-from . import pipeline, render, preferences
+from . import pipeline, render, preferences, reader
 from .store import Store, utc_now
 
 HELP = (
-    "Новости приходят автоматически. Под каждой можно выбрать «Полезно», «Мимо» или «Уже знал»."
-    "\n\nЧтобы изменить интересы, напиши пожелание обычным сообщением."
-    "\n\n/digest — получить подборку сейчас\n/profile — мои интересы"
-    "\n/settings — время и частота\n/pause и /resume — приостановить и возобновить доставку"
+    "Новости приходят автоматически. Оцени их кнопками или сохрани через «Напишу пост»."
+    "\n/feed – все новости и фильтр «Мои темы»"
+    "\n/ideas – архив практических идей · /saved – для постов"
+    "\n/digest – подборка · /last – история"
+    "\n/profile – интересы. Напиши пожелание обычным сообщением. /undo отменит последнее изменение."
+    "\n/settings – частота · /pause · /resume · /mute 2"
+    "\n/status – доставка · /coverage – охват · /sources – источники"
 )
+MENU = [[("Лента", "/feed"), ("Идеи", "/ideas"), ("Для постов", "/saved")],
+        [("Настройки", "/settings"), ("Мои интересы", "/profile")]]
+LIMITS = {"ordinary_sound": ("Звук обычных новостей", 0, 1),
+          "max_per_day": ("Обычные", 0, 30), "breaking_max_per_day": ("Срочные", 0, 10),
+          "digest_items": ("Подборка", 1, 10), "digest_hour_msk": ("Час МСК", 0, 23)}
+
+
+def controls(rows):
+    return {"inline_keyboard":[[{"text":label, "callback_data":cmd} for label, cmd in row] for row in rows]}
 
 
 class Runner:
@@ -206,6 +219,8 @@ class Runner:
                 self.store.finish_digest(False, discard="stale")
                 continue
             kind = json.loads(self.store.kv_get("digest_inflight")).get("kind", "digest")
+            if kind == "news" and not self.cfg.get("ordinary_sound"):
+                silent = True
             if kind != "digest":
                 row = pipeline.resolve_article_link(self.store, row, self.verbose)
             text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
@@ -315,7 +330,11 @@ class Runner:
 
         command = text.split()[0].split("@")[0].lower() if text else ""
         if command in ("/start", "/help"):
-            self.tg.send_message(chat_id, "Привет. Я присылаю новости по ИИ и разработке.\n\n" + HELP)
+            self.tg.send_message(chat_id, "Привет. Я присылаю новости по ИИ и разработке.\n\n" + HELP,
+                                 keyboard=controls(MENU))
+        elif command in ("/feed", "/ideas", "/saved"):
+            text, keyboard = reader.page(self.store, self.sources, self.cfg, command[1:])
+            self.tg.send_message(chat_id, text, keyboard=keyboard, silent=True)
         elif command == "/status":
             text = render.status_text(self.store, self.cfg, chat_id,
                                       fast=len(self.fast_sources()), sources=self.sources)
@@ -327,7 +346,8 @@ class Runner:
                 if usage["month_limit_rub"] is not None:
                     text += ("\nЗа месяц UTC учтено %.3f ₽, в резерве %.3f ₽, лимит %s ₽." %
                              (usage["month_cost_rub"], usage["month_reserved_rub"], usage["month_limit_rub"]))
-            self.tg.send_message(chat_id, text)
+            for part in render.message_parts(text):
+                self.tg.send_message(chat_id, part)
         elif command in ("/follow", "/unfollow", "/sourceon", "/sourceoff"):
             message = preferences.update_sources(self.store, self.base_sources, command, text.partition(" ")[2].strip())
             import json
@@ -373,19 +393,33 @@ class Runner:
             self.tg.send_message(chat_id, "Вернул предыдущие интересы." if result else "История изменений пуста.")
         elif command == "/settings":
             import json
-            limits = {"digest_hour_msk":(0,23), "digest_items":(1,10), "breaking_max_per_day":(0,10)}
+            limits = dict(LIMITS)
             if self.cfg.get("ordinary_interval_seconds"):
                 del limits["digest_hour_msk"]
             args = text.split()[1:]
             saved = json.loads(self.store.kv_get("delivery_settings", "{}"))
-            if len(args) == 2 and args[0] in limits and args[1].isascii() and args[1].isdigit():
-                low, high = limits[args[0]]
+            if len(args) == 2 and args[0] in limits and re.fullmatch("[0-9]{1,2}", args[1]):
+                _, low, high = limits[args[0]]
                 if low <= int(args[1]) <= high:
                     saved[args[0]] = int(args[1])
                     self.store.kv_set("delivery_settings", json.dumps(saved))
                     self.cfg.update(saved)
-            self.tg.send_message(chat_id, "Команда: /settings параметр число\n" +
-                "\n".join("%s = %s (%s–%s)" % (k, self.cfg.get(k), *bounds) for k,bounds in limits.items()))
+            lines = ["Доставка приостановлена" if self.is_paused() else "Доставка включена",
+                     "Лимиты за 24 часа и размер подборки. /settings параметр число"]
+            rows = [[("Возобновить", "/resume")] if self.is_paused() else
+                    [("Пауза", "/pause"), ("Тишина 2 ч", "/mute 2"), ("8 ч", "/mute 8")]]
+            for key, (label, low, high) in limits.items():
+                current = self.cfg.get(key, low)
+                lines.append("%s · %s = %s (%s–%s)" % (label, key, current, low, high))
+                if key == "ordinary_sound":
+                    toggle = "Выключить звук" if current else "Включить звук"
+                    rows.append([(toggle + " обычных новостей", "/settings ordinary_sound %d" % (1-current))])
+                    continue
+                steps = [(label + sign, "/settings %s %d" % (key, value))
+                         for sign, value in ((" −", current-1), (" +", current+1)) if low <= value <= high]
+                if steps:
+                    rows.append(steps)
+            self.tg.send_message(chat_id, "\n".join(lines), keyboard=controls(rows), silent=True)
         elif command == "/prefer" or (text and not text.startswith("/")):
             value = text.partition(" ")[2] if command == "/prefer" else text
             changed = preferences.save(self.store, value)
@@ -403,8 +437,8 @@ class Runner:
                 self.tg.send_message(chat_id, "Пока нет готовых постов в истории.")
             for row, article in articles:
                 if article:
-                    self.tg.send_message(chat_id, article, keyboard=None if row.get("feedback")
-                                         else render.feedback_keyboard(row["nid"]))
+                    keyboard = render.feedback_keyboard(row["nid"], rated=bool(row.get("feedback")))
+                    self.tg.send_message(chat_id, article, keyboard=keyboard)
         elif command == "/digest":
             if self._digest_busy:
                 self.tg.send_message(chat_id, "Сбор уже запрошен. Сообщу результат.")
@@ -442,8 +476,31 @@ class Runner:
         message = callback.get("message") or {}
         chat_id = (message.get("chat") or {}).get("id")
         message_id = message.get("message_id")
-        if not chat_id or not self._authorized(chat_id):
+        if not self.chat_id or not chat_id or not self._authorized(chat_id):
             self.tg.answer_callback(callback_id, "Это личный бот.")
+            return
+        commands = {cmd for row in MENU for _, cmd in row} | {"/pause", "/resume", "/mute 2", "/mute 8"}
+        if data in commands or re.fullmatch(r"/settings [a-z_]+ [0-9]{1,2}", data):
+            self.tg.answer_callback(callback_id, "")
+            self.handle_message({"chat":{"id":chat_id}, "text":data})
+            return
+        if re.fullmatch(r"remove[|][1-9][0-9]{0,17}", data):
+            self.store.remove_bookmark(int(data.split("|")[1]))
+            self.tg.answer_callback(callback_id, "Убрал из списка")
+            if message_id:
+                text, keyboard = reader.page(self.store, self.sources, self.cfg, "saved")
+                self.tg.edit_text(chat_id, message_id, text, keyboard=keyboard)
+            return
+        if re.fullmatch(r"save[|]-?[1-9][0-9]{0,17}", data):
+            result = reader.save(self.store, self.sources, self.cfg, int(data.split("|")[1]))
+            self.tg.answer_callback(callback_id, result)
+            return
+        page = re.fullmatch(r"page[|](feed|mine|ideas|archive|saved)[|]([0-9]{1,18})[|]([0-9]{1,9})", data)
+        if page and message_id:
+            self.tg.answer_callback(callback_id, "")
+            section, anchor, offset = page.groups()
+            text, keyboard = reader.page(self.store, self.sources, self.cfg, section, int(anchor), int(offset))
+            self.tg.edit_text(chat_id, message_id, text, keyboard=keyboard)
             return
         parts = data.split("|")
         if len(parts) != 3 or parts[0] not in ("fb","why") or parts[1] not in ("g", "b", "k", "t", "v", "a", "r"):

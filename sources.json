@@ -1,6 +1,17 @@
 {
   "sources": [
     {
+      "name": "claude_dev",
+      "tier": "fast",
+      "type": "rss",
+      "group": "ai_lab",
+      "weight": 1.5,
+      "url": "https://claude.dev/rss.xml",
+      "limit": 30,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
+    },
+    {
       "name": "openai_news",
       "type": "rss",
       "group": "ai_lab",
@@ -9,6 +20,169 @@
       "limit": 40,
       "tier": "fast",
       "official": true
+    },
+    {
+      "name": "openai_listing",
+      "type": "listing",
+      "group": "ai_lab",
+      "weight": 1.6,
+      "url": "https://openai.com/news/",
+      "limit": 20,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "anthropic_news",
+      "type": "listing",
+      "group": "ai_lab",
+      "weight": 1.5,
+      "url": "https://www.anthropic.com/news",
+      "limit": 30,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "anthropic_engineering",
+      "type": "listing",
+      "group": "ai_lab",
+      "weight": 1.4,
+      "url": "https://www.anthropic.com/engineering",
+      "limit": 25,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
+    },
+    {
+      "name": "uber_engineering",
+      "type": "listing",
+      "group": "analysis",
+      "weight": 1.1,
+      "url": "https://www.uber.com/us/en/blog/engineering/",
+      "limit": 20,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
+    },
+    {
+      "name": "hf_spaces",
+      "type": "hf_spaces",
+      "group": "community",
+      "weight": 1.0,
+      "url": "https://huggingface.co/api/spaces?sort=trendingScore&limit=10",
+      "limit": 10,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
+    },
+    {
+      "name": "github_openai",
+      "type": "github_org",
+      "group": "github",
+      "weight": 1.1,
+      "url": "https://api.github.com/orgs/openai/repos?type=public&sort=created&per_page=5",
+      "limit": 5,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
+    },
+    {
+      "name": "github_facebookresearch",
+      "type": "github_org",
+      "group": "github",
+      "weight": 1.1,
+      "url": "https://api.github.com/orgs/facebookresearch/repos?type=public&sort=created&per_page=5",
+      "limit": 5,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
+    },
+    {
+      "name": "claude_articles",
+      "type": "rss",
+      "group": "ai_lab",
+      "weight": 1.5,
+      "url": "https://claude.com/resources/articles/rss.xml",
+      "limit": 50,
+      "tier": "fast",
+      "official": true,
+      "editorial_lane": "practical"
+    },
+    {
+      "name": "claude_changelog",
+      "type": "rss",
+      "group": "product",
+      "weight": 1.5,
+      "url": "https://claude.com/changelog/rss.xml",
+      "limit": 45,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "gemini_app",
+      "type": "rss",
+      "group": "product",
+      "weight": 1.4,
+      "url": "https://blog.google/innovation-and-ai/products/gemini-app/rss/",
+      "limit": 20,
+      "tier": "fast",
+      "official": true
+    },
+    {
+      "name": "openai_cookbook",
+      "type": "rss",
+      "group": "tools",
+      "weight": 1.2,
+      "url": "https://github.com/openai/openai-cookbook/commits/main.atom",
+      "limit": 20,
+      "editorial_lane": "practical",
+      "freshness_hours": 48,
+      "title_prefix": "OpenAI Cookbook"
+    },
+    {
+      "name": "anthropic_skills",
+      "type": "rss",
+      "group": "tools",
+      "weight": 1.2,
+      "url": "https://github.com/anthropics/skills/commits/main.atom",
+      "limit": 20,
+      "editorial_lane": "practical",
+      "freshness_hours": 48,
+      "title_prefix": "Anthropic Skills"
+    },
+    {
+      "name": "alena_blog",
+      "type": "rss",
+      "group": "analysis",
+      "weight": 1.2,
+      "url": "https://blog.alena.rocks/rss.xml",
+      "limit": 20,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
+    },
+    {
+      "name": "semianalysis",
+      "type": "rss",
+      "group": "analysis",
+      "weight": 1.1,
+      "url": "https://newsletter.semianalysis.com/feed",
+      "limit": 20,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
+    },
+    {
+      "name": "meta_engineering",
+      "type": "rss",
+      "group": "analysis",
+      "weight": 1.1,
+      "url": "https://engineering.fb.com/feed/",
+      "limit": 20,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
+    },
+    {
+      "name": "spotify_engineering",
+      "type": "rss",
+      "group": "analysis",
+      "weight": 1.1,
+      "url": "https://engineering.atspotify.com/feed/",
+      "limit": 20,
+      "editorial_lane": "practical",
+      "freshness_hours": 48
     },
     {
       "name": "deepmind_blog",
@@ -883,6 +1057,7 @@
     },
     {
       "name": "hn_new",
+      "tier": "fast",
       "type": "hn_new",
       "group": "community",
       "weight": 1,

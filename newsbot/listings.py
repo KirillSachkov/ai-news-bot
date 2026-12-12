@@ -46,6 +46,7 @@ class Listing(HTMLParser):
             self.metadata = True
         elif tag in ("h2", "h3"):
             self.heading = True
+            self.heading_text = ""
         elif tag == "time":
             self.time = True
             self.stamp = attrs.get("datetime") or ""
@@ -55,14 +56,19 @@ class Listing(HTMLParser):
             return
         if self.time or self.host == "www.uber.com":
             self.stamp = self.stamp or calendar_date(data.strip())
-        if self.time or self.metadata or not self.anchor:
+        if self.time or self.metadata:
             return
-        if self.host == "www.anthropic.com" and not self.heading:
+        if self.host == "www.anthropic.com":
+            if not self.heading:
+                return
+            self.heading_text += data
+        if not self.anchor:
             return
         url = urljoin(self.base, self.anchor)
         if urlsplit(url).netloc == self.host and url.startswith("https://") and self.url in ("", url):
             self.url = url
-            self.title += data
+            if self.host != "www.anthropic.com":
+                self.title += data
 
     def handle_endtag(self, tag):
         if not self.card:
@@ -73,6 +79,9 @@ class Listing(HTMLParser):
                 self.metadata = True
             self.anchor = ""
         elif tag in ("h2", "h3"):
+            if self.host == "www.anthropic.com" and self.heading and self.url and not self.metadata:
+                self.title = self.heading_text
+                self.metadata = True
             self.heading = False
         elif tag == "time":
             self.time = False

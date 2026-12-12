@@ -111,3 +111,54 @@ class SourceExpansion(StoreCase):
         row, = self.store.pending()
         self.assertEqual(row["title"], "Introducing GPT‑6.3 Astra tutorial")
         self.assertFalse(pipeline.confirmed(row, SOURCES[row["source"]], CFG))
+
+    def test_anthropic_uses_the_entire_heading_around_a_nested_link(self):
+        body = f"""<article><time datetime="{iso()}"></time>
+            <h3>Introducing <a href="/news/guide">Claude Opus 5</a> tutorial</h3></article>
+            <article><time datetime="{iso()}"></time>
+            <h2><a href="/news/help">Introducing Claude Opus 6</a> tutorial</h2></article>"""
+        self.collect("anthropic_news", body)
+        rows = self.store.pending()
+        self.assertEqual(sorted(row["title"] for row in rows),
+                         ["Introducing Claude Opus 5 tutorial", "Introducing Claude Opus 6 tutorial"])
+        for row in rows:
+            self.assertFalse(pipeline.confirmed(row, SOURCES["anthropic_news"], CFG))
+
+    def test_changelog_and_articles_count_as_one_publisher_group(self):
+        for name in ("claude_articles", "claude_changelog"):
+            self.collect(name, f"""<rss><channel><item><title>Introducing Claude Opus 5</title>
+                <link>https://claude.com/{name}</link><pubDate>{iso()}</pubDate>
+                </item></channel></rss>""")
+        first, second = self.store.pending()
+        self.assertEqual(first["story_id"], second["story_id"])
+        self.assertEqual(pipeline.story_view(self.store, first["story_id"])["groups"], 1)
+        stats = self.store.story_stats(first["story_id"])
+        self.assertEqual((stats["sources"], stats["groups"]), (1, 1))
+
+    def test_confirmed_announcement_wins_over_weaker_feed_in_either_order(self):
+        for index, order in enumerate((("openai_news", "openai_listing"),
+                                       ("openai_listing", "openai_news"))):
+            url = f"https://openai.com/index/release-{index}/"
+            stamp = iso()
+            bodies = {
+                "openai_news": f"""<rss><channel><item><title>What's new</title>
+                    <link>{url}</link><pubDate>{stamp}</pubDate></item></channel></rss>""",
+                "openai_listing": f"""<a href="/index/release-{index}/">Introducing GPT-6.{index}
+                    <time datetime="{stamp}"></time></a>""",
+            }
+            for name in order:
+                self.collect(name, bodies[name])
+            row, = [r for r in self.store.pending() if r["url"] == url]
+            self.assertTrue(pipeline.confirmed(row, SOURCES[row["source"]], CFG))
+            self.assertEqual(row["title"], f"Introducing GPT-6.{index}")
+
+    def test_calendar_only_xml_dates_keep_day_precision(self):
+        for body in (b"<rss><channel><item><title>A</title><pubDate>2026-12-12</pubDate></item></channel></rss>",
+                     b"<feed><entry><title>B</title><published>2026-12-12</published></entry></feed>"):
+            item, = feeds.parse_feed(body)
+            self.assertEqual(item["extra"].get("date_precision"), "day")
+
+    def test_fast_polling_includes_new_hn_posts_and_claude_dev(self):
+        from newsbot.runner import Runner
+        runner = Runner(None, self.store, list(SOURCES.values()), CFG)
+        self.assertTrue({"hn_new", "claude_dev"} <= {s["name"] for s in runner.fast_sources()})

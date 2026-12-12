@@ -2,6 +2,7 @@
   "sources": [
     {
       "name": "claude_dev",
+      "tier": "fast",
       "type": "rss",
       "group": "ai_lab",
       "weight": 1.5,
@@ -1056,6 +1057,7 @@
     },
     {
       "name": "hn_new",
+      "tier": "fast",
       "type": "hn_new",
       "group": "community",
       "weight": 1,

@@ -585,12 +585,14 @@ def collect(store, sources, cfg, verbose=False):
             announcement = headlines.official_copy(item, source)
             if announcement:
                 item["extra"] = dict(item.get("extra") or {}, announcement=announcement)
+            primary = bool(announcement and source.get("role") != REFERENCE_ROLE and confirmed(item, source, cfg))
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
                 if source.get("type") in ("rss", "listing") and (source.get("official") or scoring.model_schedule_report(item) or
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
-                    store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)))
-                if announcement and confirmed(item, source, cfg) and source.get("role") != REFERENCE_ROLE:
+                    store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)),
+                                               confirmed=primary)
+                if primary:
                     store.confirm(item)
                 store.record_sighting(item, name)
                 stats["seen"] += 1
@@ -613,7 +615,7 @@ def collect(store, sources, cfg, verbose=False):
                         print("  [!] story grouping failed nid=%s: %s" % (nid, exc))
                 if source.get("role") == REFERENCE_ROLE:
                     store.mark(nid, "signal")
-                elif announcement and confirmed(item, source, cfg):
+                elif primary:
                     store.confirm(item)
         store.record_source_probe(name, max((i.get("published") or "" for i in items), default=""),
                                   len(items), fresh, time.monotonic()-started)

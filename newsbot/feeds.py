@@ -162,7 +162,7 @@ def parse_feed(payload):
         if len(summary) > 600:
             summary = summary[:597].rstrip() + "..."
 
-        published = to_iso(
+        stamp = (
             children.get("pubdate")
             or children.get("published")
             or children.get("updated")
@@ -176,8 +176,8 @@ def parse_feed(payload):
             "title": title,
             "url": url,
             "summary": summary,
-            "published": published,
-            "extra": {},
+            "published": to_iso(stamp),
+            "extra": {"date_precision": "day"} if re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp) else {},
         })
     return items
 

@@ -199,6 +199,13 @@ def outlet_name(source):
     return "hacker_news" if source and source.startswith("hn_") else source
 
 
+def outlet_group(source, group):
+    # A lab's project, changelog and newsroom feeds carry one publisher vote.
+    if outlet_name(source) in ("openai_news", "anthropic_news", "google_ai_blog"):
+        return "ai_lab"
+    return group
+
+
 def canonical_url(url):
     """Normalize a URL so the same article from different routes collapses."""
     if not url:
@@ -313,6 +320,7 @@ class Store:
         # from blocking the writer, and the busy timeout absorbs the rest.
         self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("outlet_group", 2, outlet_group, deterministic=True)
         self.db.create_function("outlet", 1, outlet_name, deterministic=True)
         self._lock = threading.RLock()
         try:
@@ -948,7 +956,7 @@ class Store:
             return {"sources": 0, "groups": 0, "sent_nid": None, "first_seen": None}
         row = self.db.execute(
             """SELECT count(DISTINCT outlet(source)) s,count(DISTINCT grp) g FROM (
-                SELECT source,grp FROM story_items WHERE story_id=?
+                SELECT source,outlet_group(source,grp) AS grp FROM story_items WHERE story_id=?
                 UNION ALL SELECT h.source,NULL FROM sightings h JOIN items i ON h.nid=i.nid WHERE i.story_id=?
             )""", (story_id,story_id)).fetchone()
         head = self.db.execute(
@@ -961,14 +969,18 @@ class Store:
             "first_seen": head["first_seen"] if head else None,
         }
 
-    def adopt_publisher_copy(self, item, window_minutes=360):
-        """Prefer the publisher's dated text to a pending community submission of its URL."""
+    def adopt_publisher_copy(self, item, window_minutes=360, *, confirmed=False):
+        """Prefer confirmed announcements over weak copies, and publisher text over tips."""
         canonical = canonical_url(item.get("url"))
         if not canonical or not item.get("published"):
             return
         with self._lock, self.db:
-            eligible = """source_group='community' AND sent_at IS NULL AND feedback IS NULL
-                          AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""
+            eligible = "sent_at IS NULL AND feedback IS NULL "
+            if confirmed:
+                eligible += "AND status IN ('pending','rejected') AND json_extract(extra,'$.announcement') IS NULL"
+            else:
+                eligible += """AND source_group='community'
+                               AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""
             row = self.db.execute("SELECT nid,source FROM items WHERE curl=? AND " + eligible,
                                   (canonical,)).fetchone()
             if not row:
@@ -980,7 +992,7 @@ class Store:
                 WHERE nid=? AND """ + eligible, (item["uid"], item["url"], item["source"], item.get("source_group"), item["title"],
                   item.get("summary") or "", item["published"], json.dumps(item.get("extra") or {}), nid))
             if updated.rowcount:
-                # A previously judged HN headline has different evidence; its
+                # A previously judged headline has different evidence; its
                 # verdict and repeat checks must not mask the publisher's copy.
                 for table in ("verdicts", "dedup_checks", "judge_failures", "repeat_failures"):
                     self.db.execute("DELETE FROM " + table + " WHERE nid=?", (nid,))
@@ -1040,7 +1052,7 @@ class Store:
         if not story_id:
             return []
         rows = self.db.execute(
-            "SELECT DISTINCT source, grp FROM story_items WHERE story_id=?",
+            "SELECT DISTINCT source, outlet_group(source,grp) AS grp FROM story_items WHERE story_id=?",
             (story_id,)).fetchall()
         return [(r["source"], r["grp"]) for r in rows]
 

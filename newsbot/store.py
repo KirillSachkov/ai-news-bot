@@ -182,6 +182,13 @@ def decode_extra(row):
 
 
 def outlet_name(source):
+    if source in ("openai_listing", "openai_cookbook", "github_openai"):
+        return "openai_news"
+    if source in ("claude_articles", "claude_changelog", "claude_dev",
+                  "anthropic_engineering", "anthropic_skills"):
+        return "anthropic_news"
+    if source == "gemini_app":
+        return "google_ai_blog"
     # HN search queries, front page and Show HN are views of the same outlet.
     return "hacker_news" if source and source.startswith("hn_") else source
 

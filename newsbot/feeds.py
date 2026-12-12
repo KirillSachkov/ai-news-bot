@@ -21,6 +21,7 @@ Notes learned the hard way while testing live sources:
 from __future__ import annotations
 
 import html
+import json
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -182,19 +183,23 @@ def parse_feed(payload):
 
 
 def rss(url, limit=None, etag=None, last_modified=None):
+    return _read_feed(url, limit, etag, last_modified, parse_feed)
+
+
+def _read_feed(url, limit, etag, last_modified, parse, **options):
     """Fetch and parse a feed, asking the server not to resend what we have.
 
     The validators matter more than they look: the fast lane polls a handful of
     feeds every ninety seconds, and without a conditional request that is a full
     download of every feed, every time, for everyone involved.
     """
-    result = fetch(url, etag=etag, last_modified=last_modified)
+    result = fetch(url, etag=etag, last_modified=last_modified, **options)
     if result.not_modified:
         return [], None, {"not_modified": True}
     if not result.ok:
         return [], result.error or ("HTTP %s" % result.status), {}
     try:
-        items = parse_feed(result.body)
+        items = parse(result.body)
     except ValueError as exc:
         return [], str(exc), {}
     if limit:
@@ -500,6 +505,36 @@ def github_rising(days=7, min_stars=150, limit=20, token=None, topic=None):
 # registry
 # --------------------------------------------------------------------------- #
 
+def public_projects(body, source):
+    rows = json.loads(body)
+    if not isinstance(rows, list):
+        raise ValueError("expected a public project list")
+    spaces = source["type"] == "hf_spaces"
+    items = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("private") or row.get("fork") or row.get("archived"):
+            continue
+        name = row.get("id" if spaces else "full_name")
+        stamp = row.get("createdAt" if spaces else "created_at")
+        published = to_iso(stamp) if isinstance(stamp, str) else None
+        if not published or not isinstance(name, str) or not re.fullmatch(r"[\w-]+/[\w.-]+", name):
+            continue
+        if spaces:
+            url = "https://huggingface.co/spaces/" + name
+            title = "Hugging Face Space: " + name
+            summary = "Interactive demo (%s), %s likes" % (row.get("sdk") or "web", row.get("likes") or 0)
+            uid = "hf-space:" + name
+        else:
+            if "/orgs/" + name.partition("/")[0].lower() + "/" not in source["url"].lower():
+                continue
+            url = "https://github.com/" + name
+            summary = strip_html(row.get("description") or "")[:600]
+            title = name + (": " + summary[:130] if summary else "")
+            uid = "gh-repo:" + name.lower()
+        items.append(dict(uid=uid, title=title, url=url, published=published, summary=summary, extra={}))
+    return items
+
+
 ADAPTERS = {
     "github_rising": lambda source: github_rising(source.get("days", 7),
                                                   source.get("min_stars", 150),
@@ -519,6 +554,8 @@ ADAPTERS = {
 def collect(source):
     """Run one source. Returns (items, error)."""
     kind = source.get("type")
+    if kind in ("listing", "github_org", "hf_spaces"):
+        return collect_with_validators(source)[:2]
     adapter = ADAPTERS.get(kind)
     if adapter is None:
         return [], "unknown source type: %s" % kind
@@ -527,6 +564,14 @@ def collect(source):
 
 def collect_with_validators(source, etag=None, last_modified=None):
     """Like collect(), but also returns HTTP cache validators when available."""
+    if source.get("type") in ("listing", "github_org", "hf_spaces"):
+        from functools import partial
+        from .listings import Listing
+        from .http import request_budget
+        parser = Listing(source).parse if source["type"] == "listing" else partial(public_projects, source=source)
+        with request_budget(8):
+            return _read_feed(source["url"], source.get("limit"), etag, last_modified,
+                              parser, timeout=8, retries=0)
     if source.get("type") == "rss":
         items, error, validators = rss(source["url"], source.get("limit"),
                                       etag=etag, last_modified=last_modified)

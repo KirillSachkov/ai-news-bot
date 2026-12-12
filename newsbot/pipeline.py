@@ -585,7 +585,7 @@ def collect(store, sources, cfg, verbose=False):
             if announcement:
                 item["extra"] = dict(item.get("extra") or {}, announcement=announcement)
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
-                if source.get("type") == "rss" and (source.get("official") or scoring.model_schedule_report(item) or
+                if source.get("type") in ("rss", "listing") and (source.get("official") or scoring.model_schedule_report(item) or
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
                     store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)))

@@ -59,7 +59,7 @@ def identity(item):
 def official_copy(item, source):
     """Only direct, dated publisher announcements can supply a free card."""
     from urllib.parse import urlsplit
-    if not (source.get("official") and source.get("type") == "rss" and item.get("published")):
+    if not (source.get("official") and source.get("type") in ("rss", "listing") and item.get("published")):
         return None
     try:
         feed = urlsplit(source.get("url") or "")

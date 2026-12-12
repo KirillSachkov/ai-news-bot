@@ -175,7 +175,8 @@ class SourceExpansion(StoreCase):
         from newsbot.listings import Listing
         for stamp in ("20261212", " 2026-12-12 ", "2026-12-12T00:00:00Z"):
             body = f'<a href="/index/t/">Introducing GPT-7<time datetime="{stamp}"></time></a>'
-            row, = Listing(SOURCES["openai_listing"]).parse(body.encode())
+            unknown = '<a href="/index/b/">B<time>Yesterday</time></a>'
+            row, = Listing(SOURCES["openai_listing"]).parse((unknown + body).encode())
             self.assertEqual(row["extra"].get("date_precision"), None if "T" in stamp else "day")
 
     def test_meta_project_and_engineering_blog_are_one_publisher(self):

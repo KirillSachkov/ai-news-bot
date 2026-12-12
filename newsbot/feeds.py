@@ -88,7 +88,7 @@ def now_iso():
 # --------------------------------------------------------------------------- #
 
 def publication_date(stamp):
-    stamp = stamp.strip()
+    stamp = (stamp or "").strip()
     if re.fullmatch(r"\d{8}", stamp):
         stamp = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}"
     try:

@@ -38,7 +38,8 @@ _VARIANT = re.compile(r"(gpt[ -]?\d+(?:\.\d+)*)[ -](mini|nano|astra|sol)", re.I)
 
 def _bundle_names(model, after):
     """Parse explicit lists and known shorthand pairs. Never treat arbitrary prose as a model."""
-    pair = _PAIR.fullmatch(after.rstrip(".!"))
+    editions = re.split(r":|\s+(?:for|with|для)\b", after, maxsplit=1, flags=re.I)[0]
+    pair = _PAIR.fullmatch(editions.rstrip(".! "))
     if not pair:
         return ()
     name, other = model.group(), pair.group(1)
@@ -46,7 +47,7 @@ def _bundle_names(model, after):
     while candidate := _MODEL.match(other):
         names.append(candidate.group())
         rest = other[candidate.end():]
-        if not rest or re.match(r"^(?::|\s+(?:for|with|для)\b)", rest, re.I):
+        if not rest:
             return names
         pair = _PAIR.fullmatch(rest)
         if not pair:

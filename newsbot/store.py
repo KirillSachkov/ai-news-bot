@@ -188,6 +188,8 @@ def decode_extra(row):
 
 
 def outlet_name(source):
+    if source == "github_facebookresearch":
+        return "meta_engineering"
     if source in ("openai_listing", "openai_cookbook", "github_openai",
                   "codex_product", "codex_releases", "openai_status"):
         return "openai_news"
@@ -203,6 +205,8 @@ def outlet_name(source):
 
 def outlet_group(source, group):
     # A lab's project, changelog and newsroom feeds carry one publisher vote.
+    if outlet_name(source) == "meta_engineering":
+        return "analysis"
     if outlet_name(source) in ("openai_news", "anthropic_news", "google_ai_blog"):
         return "ai_lab"
     return group

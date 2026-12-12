@@ -87,6 +87,18 @@ def now_iso():
 # vendor blogs, media categories)
 # --------------------------------------------------------------------------- #
 
+def publication_date(stamp):
+    stamp = stamp.strip()
+    if re.fullmatch(r"\d{8}", stamp):
+        stamp = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}"
+    try:
+        date.fromisoformat(stamp)
+        precision = {"date_precision": "day"}
+    except ValueError:
+        precision = {}
+    return to_iso(stamp), precision
+
+
 def parse_feed(payload):
     """Parse RSS 2.0 or Atom into normalized items.
 
@@ -170,21 +182,14 @@ def parse_feed(payload):
             or ""
         )
 
-        stamp = stamp.strip()
-        if re.fullmatch(r"\d{8}", stamp):
-            stamp = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}"
-        try:
-            date.fromisoformat(stamp)
-            precision = {"date_precision": "day"}
-        except ValueError:
-            precision = {}
+        published, precision = publication_date(stamp)
         uid = children.get("guid") or children.get("id") or url or title
         items.append({
             "uid": uid.strip(),
             "title": title,
             "url": url,
             "summary": summary,
-            "published": to_iso(stamp),
+            "published": published,
             "extra": precision,
         })
     return items

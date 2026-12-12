@@ -3,7 +3,7 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-from .feeds import to_iso
+from .feeds import publication_date
 
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
@@ -89,10 +89,9 @@ class Listing(HTMLParser):
             self.depth -= 1
             if not self.depth:
                 self.card = None
-                published = to_iso(self.stamp)
+                published, extra = publication_date(self.stamp)
                 self.title = " ".join(self.title.split())
                 if self.title and published:
-                    extra = {"date_precision": "day"} if len(self.stamp) == 10 else {}
                     self.items[self.url] = dict(uid=self.url, url=self.url, title=self.title,
                                                 summary="", published=published, extra=extra)
 

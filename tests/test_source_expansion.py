@@ -171,6 +171,19 @@ class SourceExpansion(StoreCase):
         row, = self.store.pending()
         self.assertTrue(pipeline.confirmed(row, SOURCES[row["source"]], CFG))
 
+    def test_listing_preserves_compact_and_padded_calendar_dates(self):
+        from newsbot.listings import Listing
+        for stamp in ("20261212", " 2026-12-12 ", "2026-12-12T00:00:00Z"):
+            body = f'<a href="/index/t/">Introducing GPT-7<time datetime="{stamp}"></time></a>'
+            row, = Listing(SOURCES["openai_listing"]).parse(body.encode())
+            self.assertEqual(row["extra"].get("date_precision"), None if "T" in stamp else "day")
+
+    def test_meta_project_and_engineering_blog_are_one_publisher(self):
+        for name in ("meta_engineering", "github_facebookresearch"):
+            nid = self.add("Introducing Llama 5", source=name, group=SOURCES[name]["group"])
+        story = pipeline.story_view(self.store, self.store.item(nid)["story_id"])
+        self.assertEqual((story["groups"], story["sources"]), (1, 1))
+
     def test_calendar_only_xml_dates_keep_day_precision(self):
         for body in (b"<rss><channel><item><title>A</title><pubDate>2026-12-12</pubDate></item></channel></rss>",
                      b"<feed><entry><title>C</title><published>20261212</published></entry></feed>",

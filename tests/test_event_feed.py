@@ -195,6 +195,7 @@ class EventFeed(StoreCase):
             self.assertEqual(key("GPT-6, GPT-7, and GPT-8"), key("GPT-6, GPT-7 and GPT-8"))
         for tail in (" for developers", ": faster inference"):
             with self.subTest(tail):
+                self.assertEqual(key("GPT-5.4 mini and nano" + tail), key("GPT-5.4 mini and nano"))
                 self.assertEqual(key("GPT-5.4 mini and GPT-5.4 nano" + tail), key("GPT-5.4 mini and nano"))
 
     def test_listing_confirms_named_models_and_shorthand_bundles_without_summary(self):

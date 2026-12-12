@@ -246,7 +246,7 @@ class Runner:
             sent += 1
 
     def evening_roundup(self):
-        from .telegram import RejectedMessage
+        from .telegram import InvalidCard, RejectedMessage
         now = datetime.now(reader.LOCAL)
         day = now.date().isoformat()
         if (not self.cfg.get("evening_items") or now.hour < self.cfg.get("evening_hour", 20)
@@ -257,7 +257,7 @@ class Runner:
         last_id = self.store.last_send_id()
         selected = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True, evening=True)
         lines = ["🌙 <b>Вечерняя подборка · %s</b>" % now.strftime("%d.%m")]
-        rows, buttons = [], []
+        rows, buttons, titles = [], [], []
         for _, _, row in selected:
             copy = render.article_copy(row, pipeline.get_verdict(self.store, row["nid"]))
             link = render.source_link(row["url"])
@@ -265,6 +265,7 @@ class Runner:
                 continue
             number = str(len(rows)+1) + ". "
             title, paragraphs = copy
+            titles.append(title)
             detail = paragraphs[0] if len(paragraphs[0]) <= 220 else ""
             line = "<b>" + number + render.esc(title) + "</b>"
             if detail:
@@ -280,8 +281,17 @@ class Runner:
         if not self.store.reserve_digest(rows, day, kind="evening", last_send_id=last_id):
             return
         try:
-            self.tg.send_message(self.chat_id, "\n\n".join(lines),
-                                 keyboard={"inline_keyboard":buttons}, silent=True)
+            try:
+                self.tg.send_message(self.chat_id, "\n\n".join(lines),
+                                     keyboard={"inline_keyboard":buttons}, silent=True)
+            except InvalidCard:
+                # A definite rejection permits a compact retry without URL buttons or anchors.
+                plain = [lines[0]]
+                for number, (row, title) in enumerate(zip(rows, titles), 1):
+                    source = row["url"] if len(row["url"].encode("utf-16-le")) <= 1000 else "Источник через /saved"
+                    plain.append("%d. %s\n%s" % (number, render.esc(title), render.esc(source)))
+                self.tg.send_message(self.chat_id, "\n\n".join(plain),
+                                     keyboard={"inline_keyboard":[[b[0]] for b in buttons]}, silent=True)
         except RejectedMessage:
             self.store.finish_digest(False)
             raise
@@ -446,7 +456,7 @@ class Runner:
             limits = dict(LIMITS)
             if self.cfg.get("ordinary_interval_seconds"):
                 del limits["digest_hour_msk"]
-                limits.update(ideas_per_day=("Идеи", 0, 12), evening_items=("Вечером", 0, 4),
+                limits.update(ideas_per_day=("Идеи", 0, 4), evening_items=("Вечером", 0, 4),
                               evening_hour=("Час UTC+8", 0, 23))
             args = text.split()[1:]
             saved = json.loads(self.store.kv_get("delivery_settings", "{}"))

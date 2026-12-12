@@ -137,3 +137,37 @@ class Automatic(StoreCase):
         self.assertEqual(self.runner.maybe_deliver(), 1)
         self.assertEqual(self.runner.maybe_deliver(), 1)
         self.assertIn("Routine publication", self.tg.messages[-1][1])
+
+    def test_explicit_invalid_roundup_retries_without_external_buttons(self):
+        from newsbot.telegram import InvalidCard
+        first = self.add("New workshop", verdict=judged(8))
+        self.store.set_url(first, "https://example.com/" + "a"*500)
+        self.add("Local models", verdict=judged(7))
+        send = self.tg.send_message
+        def transport(*args, **kwargs):
+            if any("url" in b for row in kwargs["keyboard"]["inline_keyboard"] for b in row):
+                raise InvalidCard("BUTTON_URL_INVALID")
+            return send(*args, **kwargs)
+        self.tg.send_message = transport
+        self.evening()
+        self.assertEqual(len(self.tg.messages), 1)
+        self.assertIn("Local models", self.tg.messages[0][1])
+        self.assertIn("https://example.com/", self.tg.messages[0][1])
+        self.assertEqual(len(self.store.sent_since(1)), 2)
+
+    def test_expanded_repeat_window_reaches_both_checks(self):
+        from newsbot import pipeline, llm
+        for n in range(65):
+            self.send(self.add("Workshop number %d" % n), kind="news")
+        recent = pipeline.recent_sent(self.store, self.cfg)
+        with self.subTest("local"):
+            self.assertEqual(len(recent), 65)
+        editor = llm.DeepSeek(store=self.store, api_key="offline")
+        with patch.object(editor, "_chat", return_value=('{"duplicate_of":61}', 1, 1)) as wire:
+            sample = [{"title":"Topic %d" % i} for i in range(65)]
+            self.assertEqual(editor.same_story({"title":"Other"}, {}, sample), 60)
+            self.assertIn("65. Topic 64", wire.call_args.args[0][1]["content"])
+
+    def test_idea_setting_cannot_exceed_four(self):
+        self.runner.handle_message({"chat":{"id":1}, "text":"/settings ideas_per_day 12"})
+        self.assertEqual(self.runner.cfg["ideas_per_day"], 4)

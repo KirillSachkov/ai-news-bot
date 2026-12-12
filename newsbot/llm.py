@@ -476,14 +476,13 @@ class DeepSeek:
     def same_story(self, item, verdict, recent):
         """Index into `recent` of the sent item this one retells, or None.
 
-        `recent` is newest first; up to 60 entries are shown to the model, the
-        whole repeat window of a budgeted feed (13 a day for four days is 52).
+        Show the same time window as local matching, newest first. The budget
+        reservation includes all encoded headlines before the request goes out.
         """
         if not self.enabled or not recent:
             return None
-        shown = recent[:60]
         lines = []
-        for position, other in enumerate(shown, 1):
+        for position, other in enumerate(recent, 1):
             label = other.get("title_ru") or other.get("title") or ""
             if other.get("title_ru") and other.get("title") and other["title"] != other["title_ru"]:
                 label = "%s (%s)" % (other["title_ru"], other["title"])
@@ -509,7 +508,7 @@ class DeepSeek:
             position = int(answer)
         except (TypeError, ValueError):
             raise LLMError("model returned invalid repeat index")
-        if 1 <= position <= len(shown):
+        if 1 <= position <= len(recent):
             return position - 1
         raise LLMError("model returned repeat index outside shown list")
 

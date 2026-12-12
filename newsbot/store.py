@@ -546,7 +546,7 @@ class Store:
             count, recent = self.db.execute("""
                 SELECT count(*), max(julianday(ts)) > julianday('now') - 1.0/24
                 FROM sends WHERE kind='idea' AND julianday(ts)>julianday('now')-1""").fetchone()
-            return not recent and count < int(cfg.get("ideas_per_day", 0))
+            return not recent and count < min(4, int(cfg.get("ideas_per_day", 0)))
         breaking = kind == "breaking"
         kinds = ("breaking", "breaking") if breaking else ("news", "digest")
         day, hour, gap = self.db.execute("""
@@ -1069,13 +1069,13 @@ class Store:
             (story_id,)).fetchall()
         return [(r["source"], r["grp"]) for r in rows]
 
-    def sent_since(self, hours, limit=60):
+    def sent_since(self, hours, limit=-1):
         """Items delivered in the last `hours`, newest first."""
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(hours=hours)).isoformat(timespec="seconds")
         rows = self.db.execute(
             "SELECT nid, title, summary, source, source_group, url, story_id, sent_at FROM items "
-            "WHERE status='sent' AND sent_at >= ? ORDER BY sent_at DESC LIMIT ?",
+            "WHERE status='sent' AND sent_at >= ? ORDER BY sent_at DESC,nid DESC LIMIT ?",
             (cutoff, limit)).fetchall()
         return [dict(r) for r in rows]
 

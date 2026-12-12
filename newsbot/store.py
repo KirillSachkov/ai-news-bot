@@ -534,12 +534,19 @@ class Store:
             if count != len(nids):
                 return False
             self.db.execute("UPDATE items SET status='digest_sending' WHERE nid IN (" + ids + ")", nids)
-            self.db.execute("INSERT OR REPLACE INTO kv VALUES ('digest_queue',?)",
-                            (json.dumps({"ids": nids, "day": day, "silent": False, "kind": kind}),))
+            # A roundup is one Telegram request. Claim every story together.
+            key = "digest_inflight" if kind == "evening" else "digest_queue"
+            self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",
+                            (key, json.dumps({"ids": nids, "day": day, "silent": False, "kind": kind})))
         return True
 
     def delivery_slot_available(self, kind, cfg):
         """Recheck the rolling quotas in the transaction claiming the Telegram send."""
+        if kind == "idea":
+            count, recent = self.db.execute("""
+                SELECT count(*), max(julianday(ts)) > julianday('now') - 1.0/24
+                FROM sends WHERE kind='idea' AND julianday(ts)>julianday('now')-1""").fetchone()
+            return not recent and count < int(cfg.get("ideas_per_day", 0))
         breaking = kind == "breaking"
         kinds = ("breaking", "breaking") if breaking else ("news", "digest")
         day, hour, gap = self.db.execute("""

@@ -263,6 +263,8 @@ def status_text(store, cfg, chat_id=None, fast=None, sources=None):
     if cfg.get("ordinary_interval_seconds"):
         lines.append("Проверка обычных новостей каждые %d мин, до %d за скользящие сутки. /digest — по запросу." %
                      (cfg["ordinary_interval_seconds"] // 60, cfg.get("max_per_day", 8)))
+        lines.append("Идеи · до %d за сутки. Вечером · до %d сюжетов с %02d:00 UTC+8." %
+                     (cfg.get("ideas_per_day", 0), cfg.get("evening_items", 0), cfg.get("evening_hour", 20)))
     elif cfg.get("digest_mode"):
         lines.append("Дайджест: %02d:00 МСК, до %d пунктов. /settings · /coverage" %
                      (cfg.get("digest_hour_msk",19),cfg.get("digest_items",5)))

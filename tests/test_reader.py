@@ -199,3 +199,121 @@ class Reader(StoreCase):
         self.assertIn("02.01.2018", text)
         self.assertIn("найдено", text)
         self.assertIn("нет замеров", self.command("/coverage"))
+
+    def test_only_readiness_after_first_confirmation_counts(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with patch("newsbot.store.utc_now", return_value=iso(1)):
+            self.add("OpenAI releases GPT-6.3 Astra", verdict=judged(8))
+            tip = self.add("Introducing GPT-6.4 Sol", source="hn_new", group="community", verdict=judged(8))
+            self.store.set_url(tip, URL+"sol")
+            self.send(self.add("OpenAI releases GPT-6.5", verdict=judged(8)))
+            self.runner.maybe_deliver()
+        with patch("newsbot.store.utc_now", return_value=(now - timedelta(seconds=1800)).isoformat()):
+            self.collect(LAB, "Introducing GPT-6.3 Astra", URL, iso(1))
+            self.collect(LAB, "Introducing GPT-6.4 Sol", URL+"sol", iso(1))
+            self.collect(LAB, "Introducing GPT-6.5", URL+"next", iso(1))
+        with patch("newsbot.store.utc_now", return_value=(now - timedelta(seconds=1620)).isoformat()):
+            self.runner.maybe_deliver()
+        report = self.command("/coverage")
+        self.assertIn("за 5 мин · 2/2", report)
+        self.assertIn("подтверждение → готовность 180 с (n=2)", report)
+        self.assertIn("доставлены до подтверждения 1", report)
+
+    def test_two_prices_at_one_url_keep_separate_bookmarks_and_coverage(self):
+        from newsbot.pricing import changes
+        source = dict(name="prices", product="Plans", url="https://example.com/prices")
+        changes(self.store, source, {"One":"$5", "Two":"$10"})
+        changes(self.store, source, {"One":"$6", "Two":"$11"})
+        feed = self.command("/feed")
+        self.assertIn("$6", feed)
+        self.assertIn("$11", feed)
+        self.tap(self.button("1 · Напишу"))
+        self.assertIn("prices · 2 · 0 · 0 · 0 · 1", self.command("/coverage"))
+        self.command("/feed")
+        self.tap(self.button("2 · Напишу"))
+        self.assertEqual(self.command("/saved").count("Plans"), 2)
+
+    def test_resolved_link_and_idea_do_not_repeat_training_after_restart(self):
+        nid = self.add("AI model", verdict=judged(8))
+        self.store.set_url(nid, "https://news.google.com/articles/123")
+        self.collect(self.sources[1], "AI model", "https://news.google.com/articles/123", iso())
+        self.command("/ideas")
+        idea = self.button("Напишу")
+        self.command("/feed")
+        save = self.button("Напишу")
+        self.tap(save)
+        weights = self.store.weights()
+        original = "https://example.com/model"
+        with patch("newsbot.http.google_news_url", return_value=original):
+            pipeline.resolve_article_link(self.store, self.store.item(nid))
+        self.collect(self.sources[1], "AI model", original, iso())
+        self.restart()
+        self.command("/ideas")
+        self.tap(self.button("Напишу"))
+        self.tap(save)
+        self.tap(idea)
+        self.assertEqual(self.store.weights(), weights)
+        self.assertEqual(self.command("/saved").count("AI model"), 1)
+        self.assertIn(original, self.command("/saved"))
+
+    def test_owner_can_remove_and_restore_without_retraining(self):
+        self.add("AI model")
+        self.command("/feed")
+        save = self.button("Напишу")
+        self.tap(save)
+        weights = self.store.weights()
+        self.command("/saved")
+        remove = self.button("Убрать")
+        self.tap(remove, chat=9)
+        self.assertIn("AI model", self.command("/saved"))
+        self.tap(remove)
+        self.restart()
+        self.assertNotIn("AI model", self.command("/saved"))
+        self.tap(save)
+        self.assertIn("AI model", self.command("/saved"))
+        self.assertEqual(self.store.weights(), weights)
+
+    def test_recent_growth_is_browsable_even_after_first_discovery_ages_out(self):
+        item = dict(uid="gh", title="Agent tool", url="https://github.com/acme/tool",
+                    source="gh", published=iso(800), extra={"discovery_kind":"project", "points":10})
+        source = dict(name="gh", type="github_rising")
+        with patch("newsbot.store.utc_now", return_value=iso(100)):
+            self.store.observed_item(item, source)
+            self.store.add_item(item)
+        self.store.observed_item(item, source, now=iso(2))
+        self.store.observed_item(dict(item, extra={"discovery_kind":"project","points":45}), source)
+        text = self.command("/feed")
+        self.assertIn("Agent tool", text)
+        self.assertIn("рост", text)
+
+    def test_calendar_dates_never_invent_publication_times_or_second_delays(self):
+        day = datetime.now(timezone.utc).date()
+        item = dict(uid="day", title="Introducing GPT-6.3 Astra", url=URL,
+                    published=day.isoformat()+"T00:00:00+00:00", extra={"date_precision":"day"})
+        cfg = dict(self.cfg, max_age_hours=24)
+        with patch.object(pipeline, "fetch_source", return_value=([item], None, {})):
+            pipeline.collect(self.store, [dict(LAB, editorial_lane="practical")], cfg)
+        for command in ("/feed", "/ideas"):
+            text = self.command(command)
+            self.assertIn(day.strftime("%d.%m.%Y"), text)
+            self.assertNotIn("08:00", text)
+        self.assertIn("публикация → подтверждение · нет данных", self.command("/coverage"))
+
+    def test_only_ordinary_pushes_are_silent_by_default_and_sound_persists(self):
+        self.command("/settings max_per_day 3")
+        self.add("AI model", verdict=judged(8))
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        self.assertTrue(self.tg.messages[-1][2]["silent"])
+        self.command("/settings")
+        self.tap(self.button("Включить звук"))
+        self.restart()
+        self.store.kv_set("next_ordinary_check", 0)
+        self.add("Developer tools", verdict=judged(8))
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        self.assertFalse(self.tg.messages[-1][2]["silent"])
+        self.command("/settings")
+        self.tap(self.button("Выключить звук"))
+        self.command("/settings breaking_max_per_day 3")
+        self.add("Cloud services", verdict=judged(10))
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        self.assertFalse(self.tg.messages[-1][2]["silent"])

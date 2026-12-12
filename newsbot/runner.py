@@ -39,7 +39,8 @@ HELP = (
 )
 MENU = [[("Лента", "/feed"), ("Идеи", "/ideas"), ("Для постов", "/saved")],
         [("Настройки", "/settings"), ("Мои интересы", "/profile")]]
-LIMITS = {"max_per_day": ("Обычные", 0, 30), "breaking_max_per_day": ("Срочные", 0, 10),
+LIMITS = {"ordinary_sound": ("Звук обычных новостей", 0, 1),
+          "max_per_day": ("Обычные", 0, 30), "breaking_max_per_day": ("Срочные", 0, 10),
           "digest_items": ("Подборка", 1, 10), "digest_hour_msk": ("Час МСК", 0, 23)}
 
 
@@ -218,6 +219,8 @@ class Runner:
                 self.store.finish_digest(False, discard="stale")
                 continue
             kind = json.loads(self.store.kv_get("digest_inflight")).get("kind", "digest")
+            if kind == "news" and not self.cfg.get("ordinary_sound"):
+                silent = True
             if kind != "digest":
                 row = pipeline.resolve_article_link(self.store, row, self.verbose)
             text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
@@ -408,6 +411,10 @@ class Runner:
             for key, (label, low, high) in limits.items():
                 current = self.cfg.get(key, low)
                 lines.append("%s · %s = %s (%s–%s)" % (label, key, current, low, high))
+                if key == "ordinary_sound":
+                    toggle = "Выключить звук" if current else "Включить звук"
+                    rows.append([(toggle + " обычных новостей", "/settings ordinary_sound %d" % (1-current))])
+                    continue
                 steps = [(label + sign, "/settings %s %d" % (key, value))
                          for sign, value in ((" −", current-1), (" +", current+1)) if low <= value <= high]
                 if steps:
@@ -476,6 +483,13 @@ class Runner:
         if data in commands or re.fullmatch(r"/settings [a-z_]+ [0-9]{1,2}", data):
             self.tg.answer_callback(callback_id, "")
             self.handle_message({"chat":{"id":chat_id}, "text":data})
+            return
+        if re.fullmatch(r"remove[|][1-9][0-9]{0,17}", data):
+            self.store.remove_bookmark(int(data.split("|")[1]))
+            self.tg.answer_callback(callback_id, "Убрал из списка")
+            if message_id:
+                text, keyboard = reader.page(self.store, self.sources, self.cfg, "saved")
+                self.tg.edit_text(chat_id, message_id, text, keyboard=keyboard)
             return
         if re.fullmatch(r"save[|]-?[1-9][0-9]{0,17}", data):
             result = reader.save(self.store, self.sources, self.cfg, int(data.split("|")[1]))

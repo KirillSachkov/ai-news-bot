@@ -26,7 +26,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from . import events as headlines, feeds, render, score as scoring, x_sources, http
-from .store import _COMMON_ENTITIES, canonical_url, entity_tokens, outlet_name, title_key, utc_now  # noqa: F401
+from .store import publication_stamp, _COMMON_ENTITIES, canonical_url, entity_tokens, outlet_name, title_key, utc_now  # noqa: F401
 
 REFERENCE_ROLE = "reference"
 
@@ -573,7 +573,7 @@ def collect(store, sources, cfg, verbose=False):
                     store.db.execute("""
                         INSERT OR IGNORE INTO ideas(curl,source,source_group,title,url,published,discovered,summary,featured)
                         VALUES (?,?,?,?,?,?,?,?,?)""", (canonical_url(item["url"]), name, source.get("group"),
-                        item["title"], item["url"], item["published"], utc_now(), item.get("summary"),
+                        item["title"], item["url"], publication_stamp(item), utc_now(), item.get("summary"),
                         scoring.practical_idea(item)))
             if not is_fresh_enough(item, cfg):
                 stats["old"] += 1
@@ -1208,7 +1208,8 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
             continue
         keyboard = render.feedback_keyboard(row["nid"])
         try:
-            tg.send_message(chat_id, text, keyboard=keyboard)
+            tg.send_message(chat_id, text, keyboard=keyboard,
+                            silent=not breaking and not cfg.get("ordinary_sound"))
         except Exception as exc:
             store.kv_set("delivery_error", "nid=%s: %s" % (row["nid"], str(exc)[:250]))
             if verbose:

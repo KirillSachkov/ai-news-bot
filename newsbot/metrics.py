@@ -18,7 +18,7 @@ def confirmed_events(store):
             WHERE c.observed>=? GROUP BY event
         )
         SELECT e.event,e.published,e.evidence,min(i.discovered) discovered,
-               min(i.ready_at) ready,min(i.sent_at) sent
+               min(CASE WHEN i.ready_at>=e.evidence THEN i.ready_at END) ready,min(i.sent_at) sent
         FROM events e JOIN items i ON i.story_id=e.story OR i.nid=e.nid
         GROUP BY e.event
     """, (week_start(),)).fetchall()
@@ -35,9 +35,12 @@ def timing(store, detail=False):
     if not events:
         return "За 7 дней пока нет замеров подтверждённых анонсов."
     now = datetime.now(timezone.utc).isoformat()
-    qualified = timely = waiting = held = 0
+    qualified = timely = waiting = held = earlier = 0
     for event in events:
         ready, sent = event["ready"], event["sent"]
+        if sent and sent < event["evidence"]:
+            earlier += 1
+            continue
         delay = seconds(event["evidence"], ready)
         if ready or seconds(event["evidence"], now) >= 300:
             qualified += 1
@@ -48,7 +51,8 @@ def timing(store, detail=False):
     lines = ["Подтверждённые анонсы за 7 дней · готовы за 5 мин · %d/%d%s · цель 90%%" %
              (timely, qualified, pct),
              "Без завершённого окна %d · без готовой карточки %d · готовы без доставки %d" %
-             (len(events) - qualified, waiting, held)]
+             (len(events) - earlier - qualified, waiting, held),
+             "Уже доставлены до подтверждения %d" % earlier]
     if detail:
         lines.append("Медианы по событиям · отсчёт от первого наблюдения официального анонса")
         for label, start, end in (
@@ -69,7 +73,8 @@ def source_events(store):
     """Credit each source once for a story, even when a sibling was sent."""
     return store.db.execute("""
         WITH recent AS (
-            SELECT coalesce(story_id,-nid) event, nid, source, status, feedback, curl
+            SELECT coalesce(story_id,-nid) event, nid, source, status, feedback,
+                   CASE WHEN source_group='pricing' THEN 'price:' || nid ELSE curl END curl
             FROM items WHERE discovered>=? AND status!='signal'
         ), carriers AS (
             SELECT event, source FROM recent
@@ -77,7 +82,7 @@ def source_events(store):
         ), results AS (
             SELECT event, max(status='sent') sent, max(feedback='good') good,
                    max(feedback='known') late, max(b.id IS NOT NULL) saved
-            FROM recent r LEFT JOIN bookmarks b ON b.curl=r.curl GROUP BY event
+            FROM recent r LEFT JOIN bookmarks b ON b.curl=r.curl AND b.hidden=0 GROUP BY event
         )
         SELECT c.source, count(*), sum(sent), coalesce(sum(good),0), coalesce(sum(late),0), sum(saved)
         FROM carriers c JOIN results USING(event)

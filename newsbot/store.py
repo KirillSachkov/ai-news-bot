@@ -116,6 +116,9 @@ CREATE TABLE IF NOT EXISTS confirmations (
 );
 CREATE INDEX IF NOT EXISTS idx_confirmation_time ON confirmations(observed);
 
+CREATE TABLE IF NOT EXISTS article_redirects (
+    curl TEXT PRIMARY KEY, nid INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS bookmarks (
     id INTEGER PRIMARY KEY, curl TEXT UNIQUE NOT NULL, snapshot TEXT NOT NULL, saved_at TEXT NOT NULL
 );
@@ -144,7 +147,10 @@ CREATE TABLE IF NOT EXISTS collection_runs (
 
 # Columns added after the first release; SQLite has no "ADD COLUMN IF NOT
 # EXISTS", so they are applied one by one and duplicates are ignored.
+FEED_TIME = "coalesce(CASE WHEN json_valid(extra) THEN json_extract(extra,'$.freshness_at') END, discovered)"
 MIGRATIONS = (
+    "CREATE INDEX IF NOT EXISTS idx_feed_time ON items(%s)" % FEED_TIME,
+    "ALTER TABLE bookmarks ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE items ADD COLUMN ready_at TEXT",
     "CREATE INDEX IF NOT EXISTS idx_items_url ON items(url)",
     "ALTER TABLE items ADD COLUMN curl TEXT",
@@ -212,6 +218,20 @@ def canonical_url(url):
         return urlunsplit((scheme, netloc, path, urlencode(query), ""))
     except Exception:
         return url
+
+
+def publication_stamp(row):
+    stamp = row["published"]
+    if (row.get("extra") or {}).get("date_precision") == "day":
+        return stamp[:10]
+    return stamp
+
+
+def bookmark_key(row):
+    # A price page can report multiple distinct changes in one observation.
+    if row.get("source_group") == "pricing" and row.get("nid"):
+        return "price:%d" % row["nid"]
+    return canonical_url(row["url"])
 
 
 def title_key(title):
@@ -350,10 +370,23 @@ class Store:
         without persisting the result the buttons rebuilt later (after a rating)
         would point back at the opaque redirect.
         """
-        with self._lock:
-            self.db.execute("UPDATE items SET url=?, curl=? WHERE nid=?",
-                            (url, canonical_url(url), nid))
-            self.db.commit()
+        with self._lock, self.db:
+            row = self.item(nid)
+            if not row:
+                return
+            self.db.execute("UPDATE items SET url=?, curl=? WHERE nid=?", (url, canonical_url(url), nid))
+            old = bookmark_key(row)
+            new = bookmark_key(dict(row, url=url))
+            if old and new and old != new:
+                self.db.execute("INSERT OR REPLACE INTO article_redirects VALUES (?,?)", (old, nid))
+                self.db.execute("""
+                    UPDATE OR IGNORE bookmarks SET curl=?,snapshot=json_set(snapshot,'$.url',?)
+                    WHERE curl=?
+                """, (new, url, old))
+                # Both the redirect and the publisher URL may already be saved.
+                self.db.execute("""UPDATE bookmarks SET hidden=0 WHERE curl=?
+                                AND EXISTS(SELECT 1 FROM bookmarks WHERE curl=? AND hidden=0)""", (new, old))
+                self.db.execute("UPDATE bookmarks SET hidden=1 WHERE curl=?", (old,))
 
     def exists(self, uid):
         row = self.db.execute("SELECT 1 FROM items WHERE uid=?", (uid,)).fetchone()
@@ -720,12 +753,18 @@ class Store:
     def save_for_post(self, row, adjustments):
         with self.db:
             added = self.db.execute("INSERT OR IGNORE INTO bookmarks(curl,snapshot,saved_at) VALUES (?,?,?)",
-                                    (canonical_url(row["url"]), json.dumps(row), utc_now()))
+                                    (bookmark_key(row), json.dumps(row), utc_now()))
             if not added.rowcount:
-                return False
+                restored = self.db.execute("UPDATE bookmarks SET hidden=0 WHERE curl=? AND hidden=1",
+                                           (bookmark_key(row),))
+                return bool(restored.rowcount)
             for kind, key, delta in adjustments:
                 self._adjust_weight(kind, key, delta)
             return True
+
+    def remove_bookmark(self, key):
+        with self.db:
+            self.db.execute("UPDATE bookmarks SET hidden=1 WHERE id=?", (key,))
 
     def bump_weight(self, kind, key, delta, cap=3.0):
         with self.db:
@@ -937,7 +976,7 @@ class Store:
             nid = row["nid"]
             updated = self.db.execute("""
                 UPDATE OR IGNORE items SET uid=?,url=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
-                                           status='pending',score=0
+                                           status='pending',score=0,ready_at=NULL
                 WHERE nid=? AND """ + eligible, (item["uid"], item["url"], item["source"], item.get("source_group"), item["title"],
                   item.get("summary") or "", item["published"], json.dumps(item.get("extra") or {}), nid))
             if updated.rowcount:
@@ -956,7 +995,7 @@ class Store:
             self.db.execute("""
                 INSERT OR IGNORE INTO confirmations(nid,source,published,observed)
                 SELECT nid,?,?,? FROM items WHERE curl=? OR uid=? ORDER BY nid LIMIT 1
-            """, (item["source"], item["published"], utc_now(), canonical_url(item["url"]), item["uid"]))
+            """, (item["source"], publication_stamp(item), utc_now(), canonical_url(item["url"]), item["uid"]))
 
     def record_ready(self, rows):
         ids = [row["nid"] for row in rows if not row.get("ready_at")]

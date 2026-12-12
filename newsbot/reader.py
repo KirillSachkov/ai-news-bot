@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import islice
 
 from . import pipeline, preferences, render, score
-from .store import canonical_url, decode_extra
+from .store import FEED_TIME, bookmark_key, decode_extra, publication_stamp
 
 PAGE = 3
 LOCAL = timezone(timedelta(hours=8))
@@ -14,6 +14,8 @@ LOCAL = timezone(timedelta(hours=8))
 def date_label(stamp):
     try:
         dt = datetime.fromisoformat((stamp or "").replace("Z", "+00:00"))
+        if len(stamp) == 10:
+            return dt.strftime("%d.%m.%Y")
         if not dt.tzinfo:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(LOCAL).strftime("%d.%m.%Y %H:%M")
@@ -32,7 +34,7 @@ def feed(store, cfg, blocked, anchor, mine):
     since = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat(timespec="seconds")
     rows = store.db.execute("""
         SELECT nid,source,source_group,title,url,published,discovered,story_id,status,score,summary,extra
-        FROM items WHERE discovered>=? AND nid<=? ORDER BY discovered DESC,nid DESC""", (since, anchor))
+        FROM items WHERE %s>=? AND nid<=? ORDER BY %s DESC,nid DESC""" % (FEED_TIME, FEED_TIME), (since, anchor))
     seen = set()
     for raw in rows:
         row = decode_extra(dict(raw))
@@ -41,7 +43,7 @@ def feed(store, cfg, blocked, anchor, mine):
             continue
         if not visible(row, cfg, blocked):
             continue
-        keys = {("url", canonical_url(row["url"]))}
+        keys = {("item", bookmark_key(row))}
         if row["story_id"]:
             keys.add(("story", row["story_id"]))
         if keys & seen:
@@ -85,6 +87,14 @@ def save(store, sources, cfg, nid):
     if nid < 0:
         item = store.db.execute("SELECT * FROM ideas WHERE id=?", (-nid,)).fetchone()
         row = dict(item) if item else None
+        if row:
+            # Old idea buttons keep the archive ID even after the corresponding
+            # news item resolves its Google News link at delivery.
+            resolved = store.db.execute("""
+                SELECT i.url FROM article_redirects r JOIN items i ON i.nid=r.nid WHERE r.curl=?
+            """, (row["curl"],)).fetchone()
+            if resolved:
+                row["url"] = resolved[0]
     else:
         row = store.item(nid)
     if not row or not visible(row, cfg, blocked_sources(sources, cfg)):
@@ -105,8 +115,8 @@ def page(store, sources, cfg, section, anchor=0, offset=0):
     blocked = blocked_sources(sources, cfg)
     if section == "saved":
         anchor = anchor or store.db.execute("SELECT max(id) FROM bookmarks").fetchone()[0] or 0
-        saved = store.db.execute("SELECT snapshot FROM bookmarks WHERE id<=? ORDER BY id DESC", (anchor,))
-        snapshots = (json.loads(r[0]) for r in saved)
+        saved = store.db.execute("SELECT snapshot,id FROM bookmarks WHERE hidden=0 AND id<=? ORDER BY id DESC", (anchor,))
+        snapshots = (dict(json.loads(r[0]), bookmark=r[1]) for r in saved)
         entries = (row for row in snapshots if visible(row, cfg, blocked))
         lines = ["<b>Напишу пост</b> · UTC+8"]
     elif section in ("ideas", "archive"):
@@ -127,9 +137,11 @@ def page(store, sources, cfg, section, anchor=0, offset=0):
     rows = list(islice(entries, offset, offset + PAGE + 1))
     buttons = []
     for number, row in enumerate(rows[:PAGE], 1):
-        stamp = date_label(row.get("published")) or "найдено " + date_label(row["discovered"])
+        stamp = date_label(publication_stamp(row)) or "найдено " + date_label(row["discovered"])
         if (row.get("extra") or {}).get("freshness_basis") and date_label(row.get("published")):
             stamp += " · найдено " + date_label(row["discovered"])
+        if (row.get("extra") or {}).get("freshness_basis") == "interest_growth":
+            stamp += " · рост " + date_label(row["extra"]["freshness_at"])
         title = render.esc_clip(" ".join(row["title"].split()), 210)
         link = render.source_link(row["url"])
         if len(link) > 600:
@@ -137,7 +149,9 @@ def page(store, sources, cfg, section, anchor=0, offset=0):
             link = "ссылка под списком"
         lines.append("<b>%s. %s</b>\n%s · %s · %s" % (
             number, title, stamp, render.esc_clip(row["source"], 60), link))
-        if section != "saved":
+        if section == "saved":
+            buttons.append([{"text":"%s · Убрать" % number, "callback_data":"remove|%d" % row["bookmark"]}])
+        else:
             nid = -row["id"] if "id" in row else row["nid"]
             buttons.append([render.save_button(nid, "%s · " % number)])
         if "id" in row:

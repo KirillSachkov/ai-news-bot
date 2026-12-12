@@ -188,12 +188,14 @@ def decode_extra(row):
 
 
 def outlet_name(source):
-    if source in ("openai_listing", "openai_cookbook", "github_openai"):
+    if source in ("openai_listing", "openai_cookbook", "github_openai",
+                  "codex_product", "codex_releases", "openai_status"):
         return "openai_news"
     if source in ("claude_articles", "claude_changelog", "claude_dev",
-                  "anthropic_engineering", "anthropic_skills"):
+                  "anthropic_engineering", "anthropic_skills", "gh_claude_code",
+                  "anthropic_status", "claude_prices"):
         return "anthropic_news"
-    if source == "gemini_app":
+    if source in ("gemini_app", "gemini_cli", "deepmind_blog"):
         return "google_ai_blog"
     # HN search queries, front page and Show HN are views of the same outlet.
     return "hacker_news" if source and source.startswith("hn_") else source
@@ -977,7 +979,7 @@ class Store:
         with self._lock, self.db:
             eligible = "sent_at IS NULL AND feedback IS NULL "
             if confirmed:
-                eligible += "AND status IN ('pending','rejected') AND json_extract(extra,'$.announcement') IS NULL"
+                eligible += "AND status IN ('pending','rejected') AND NOT EXISTS (SELECT 1 FROM confirmations c WHERE c.nid=items.nid)"
             else:
                 eligible += """AND source_group='community'
                                AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""

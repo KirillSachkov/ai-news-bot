@@ -256,6 +256,28 @@ class Reader(StoreCase):
         self.assertEqual(self.command("/saved").count("AI model"), 1)
         self.assertIn(original, self.command("/saved"))
 
+    def test_resolved_link_returning_with_new_guid_does_not_retrain(self):
+        from newsbot import reader
+        redirect = "https://news.google.com/articles/123"
+        first = self.add("AI model")
+        self.store.set_url(first, redirect)
+        reader.save(self.store, self.sources, self.cfg, first)
+        weights = self.store.weights()
+        self.store.set_url(first, "https://example.com/model")
+        second = self.add("Another title")
+        self.store.set_url(second, redirect)
+        self.restart()
+        reader.save(self.store, self.sources, self.cfg, second)
+        self.assertEqual(self.store.weights(), weights)
+        self.assertNotIn(redirect, self.command("/saved"))
+
+    def test_ideas_suggest_specific_experiments(self):
+        self.collect(self.sources[1], "OpenAI Cookbook: Audio diarization", "https://github.com/x/a", iso())
+        self.collect(self.sources[1], "Rolling out AI agents at Uber", "https://tools.example/case", iso(2))
+        text = self.command("/ideas")
+        self.assertIn("говорящих", text)
+        self.assertIn("внедрения", text)
+
     def test_owner_can_remove_and_restore_without_retraining(self):
         self.add("AI model")
         self.command("/feed")

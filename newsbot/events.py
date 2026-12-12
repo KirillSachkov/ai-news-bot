@@ -29,21 +29,31 @@ _ACCESS = re.compile(
 
 
 def _model_key(name):
-    return re.sub(r"[ -]", "", name.casefold())
+    return re.sub(r"[ -]", "", re.sub(r"(?<=\d)[ -](?=\d)", "_", name.casefold()))
 
 
-_PAIR = re.compile(r"\s*(?:and|&|и|,)\s+(.+)$", re.I)
+_PAIR = re.compile(r"\s*(?:(?:, )?(?:and|и|&)|,)\s+(.+)$", re.I)
 _VARIANT = re.compile(r"(gpt[ -]?\d+(?:\.\d+)*)[ -](mini|nano|astra|sol)", re.I)
 
 
 def _bundle_names(model, after):
-    """Expand only known paired editions. Never treat arbitrary prose as a model."""
+    """Parse explicit lists and known shorthand pairs. Never treat arbitrary prose as a model."""
     pair = _PAIR.fullmatch(after.rstrip(".!"))
     if not pair:
         return ()
     name, other = model.group(), pair.group(1)
-    if _MODEL.fullmatch(other):
-        return name, other
+    names = [name]
+    while candidate := _MODEL.match(other):
+        names.append(candidate.group())
+        rest = other[candidate.end():]
+        if not rest or re.match(r"^(?::|\s+(?:for|with|для)\b)", rest, re.I):
+            return names
+        pair = _PAIR.fullmatch(rest)
+        if not pair:
+            return ()
+        other = pair.group(1)
+    if len(names) > 1:
+        return ()
     variant = _VARIANT.fullmatch(name)
     if variant and {variant.group(2).casefold(), other.casefold()} in ({"mini", "nano"}, {"astra", "sol"}):
         return name, variant.group(1) + " " + other
@@ -73,6 +83,8 @@ def identity(item):
     names = _bundle_names(model, after)
     if names and _ANNOUNCE.search(before):
         return "bundle:" + "+".join(sorted(_model_key(name) for name in names))
+    if _MODEL.search(after) and _PAIR.fullmatch(after):
+        return "related:" + title.casefold()
     if model.group().casefold().startswith("nano banana ") and re.fullmatch(
             r" and a (?:fresh )?new image experience[.!]?", after, re.I):
         after = ""

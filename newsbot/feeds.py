@@ -25,7 +25,7 @@ import json
 import re
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode
 
@@ -170,6 +170,14 @@ def parse_feed(payload):
             or ""
         )
 
+        stamp = stamp.strip()
+        if re.fullmatch(r"\d{8}", stamp):
+            stamp = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}"
+        try:
+            date.fromisoformat(stamp)
+            precision = {"date_precision": "day"}
+        except ValueError:
+            precision = {}
         uid = children.get("guid") or children.get("id") or url or title
         items.append({
             "uid": uid.strip(),
@@ -177,7 +185,7 @@ def parse_feed(payload):
             "url": url,
             "summary": summary,
             "published": to_iso(stamp),
-            "extra": {"date_precision": "day"} if re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp) else {},
+            "extra": precision,
         })
     return items
 
@@ -551,10 +559,13 @@ ADAPTERS = {
 }
 
 
+VALIDATED_LISTINGS = ("listing", "github_org", "hf_spaces")
+
+
 def collect(source):
     """Run one source. Returns (items, error)."""
     kind = source.get("type")
-    if kind in ("listing", "github_org", "hf_spaces"):
+    if kind in VALIDATED_LISTINGS:
         return collect_with_validators(source)[:2]
     adapter = ADAPTERS.get(kind)
     if adapter is None:
@@ -564,7 +575,7 @@ def collect(source):
 
 def collect_with_validators(source, etag=None, last_modified=None):
     """Like collect(), but also returns HTTP cache validators when available."""
-    if source.get("type") in ("listing", "github_org", "hf_spaces"):
+    if source.get("type") in VALIDATED_LISTINGS:
         from functools import partial
         from .listings import Listing
         from .http import request_budget

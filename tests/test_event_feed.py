@@ -177,6 +177,26 @@ class EventFeed(StoreCase):
             self.send(row["nid"], kind="breaking")
         self.assertEqual(len(sent), 3)
 
+    def test_listing_preserves_qualified_bundles_and_size_boundaries(self):
+        from newsbot import events
+        def key(title):
+            row = dict(title="Introducing " + title, url=URL, published=iso())
+            copy = events.official_copy(row, LAB)
+            self.assertTrue(copy, title)
+            for name in ("GPT-7", "GPT-8"):
+                if name in title:
+                    self.assertIn(name, copy[0])
+            return events.identity(row)
+        with self.subTest("sizes"):
+            self.assertNotEqual(key("Qwen 2 7B"), key("Qwen 27B"))
+            self.assertEqual(key("Qwen 2 7B"), key("Qwen-2-7B"))
+        with self.subTest("three"):
+            self.assertNotEqual(key("GPT-6, GPT-7 and GPT-8"), key("GPT-6"))
+            self.assertEqual(key("GPT-6, GPT-7, and GPT-8"), key("GPT-6, GPT-7 and GPT-8"))
+        for tail in (" for developers", ": faster inference"):
+            with self.subTest(tail):
+                self.assertEqual(key("GPT-5.4 mini and GPT-5.4 nano" + tail), key("GPT-5.4 mini and nano"))
+
     def test_listing_confirms_named_models_and_shorthand_bundles_without_summary(self):
         from newsbot import feeds, http, render
         from test_source_expansion import SOURCES

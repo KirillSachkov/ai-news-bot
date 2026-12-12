@@ -62,6 +62,10 @@ def feed(store, cfg, blocked, anchor, mine):
 
 def angle(row):
     topic = (row["title"] + " " + (row.get("summary") or "")).lower()
+    if re.search(r"diariz|transcri|audio|speech|аудио|распознаван\w* речи", topic):
+        return "Различает ли модель говорящих? Проверка – сверить реплики и таймкоды в записи с перебиваниями."
+    if re.search(r"roll(?:ing|ed)?[ -]?out|adoption|at scale|внедрен", topic):
+        return "Что изменилось после внедрения? Проверка – сопоставить долю активных пользователей и время на задачу."
     if re.search(r"eval|benchmar|тест|оценк", topic):
         return "Где метрика скрывает ошибки? Проверка – разобрать три провала на своих примерах."
     if re.search(r"cost|budget|token|pricing|токен|цен[аы]", topic):
@@ -87,16 +91,15 @@ def save(store, sources, cfg, nid):
     if nid < 0:
         item = store.db.execute("SELECT * FROM ideas WHERE id=?", (-nid,)).fetchone()
         row = dict(item) if item else None
-        if row:
-            # Old idea buttons keep the archive ID even after the corresponding
-            # news item resolves its Google News link at delivery.
-            resolved = store.db.execute("""
-                SELECT i.url FROM article_redirects r JOIN items i ON i.nid=r.nid WHERE r.curl=?
-            """, (row["curl"],)).fetchone()
-            if resolved:
-                row["url"] = resolved[0]
     else:
         row = store.item(nid)
+    # A new GUID and an old archive button can both carry the original redirect.
+    if row:
+        resolved = store.db.execute("""
+            SELECT i.url FROM article_redirects r JOIN items i ON i.nid=r.nid WHERE r.curl=?
+        """, (bookmark_key(row),)).fetchone()
+        if resolved:
+            row["url"] = resolved[0]
     if not row or not visible(row, cfg, blocked_sources(sources, cfg)):
         return "Материал недоступен"
     adjustments = []

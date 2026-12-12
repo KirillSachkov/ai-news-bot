@@ -152,8 +152,28 @@ class SourceExpansion(StoreCase):
             self.assertTrue(pipeline.confirmed(row, SOURCES[row["source"]], CFG))
             self.assertEqual(row["title"], f"Introducing GPT-6.{index}")
 
+    def test_product_and_lab_coverage_count_once(self):
+        for lab, projects in (("anthropic_news", ["gh_claude_code", "claude_articles"]),
+                              ("openai_news", ["codex_product", "codex_releases"])):
+            title = "Introducing " + ("GPT-7" if lab == "openai_news" else "Claude Opus 5")
+            for name in [lab] + projects:
+                nid = self.add(title, source=name, group=SOURCES[name]["group"])
+            story = pipeline.story_view(self.store, self.store.item(nid)["story_id"])
+            self.assertEqual((story["groups"], story["sources"]), (1, 1))
+
+    def test_unconfirmed_old_feed_cannot_block_a_fresh_listing(self):
+        self.collect("openai_news", f"""<rss><channel><item><title>Introducing GPT-7</title>
+            <link>https://openai.com/index/seven/</link><pubDate>{iso(7)}</pubDate>
+            </item></channel></rss>""")
+        self.assertEqual(len(self.store.pending()), 1)
+        self.collect("openai_listing", f"""<a href="/index/seven/">Introducing GPT-7
+            <time datetime="{iso()}"></time></a>""")
+        row, = self.store.pending()
+        self.assertTrue(pipeline.confirmed(row, SOURCES[row["source"]], CFG))
+
     def test_calendar_only_xml_dates_keep_day_precision(self):
         for body in (b"<rss><channel><item><title>A</title><pubDate>2026-12-12</pubDate></item></channel></rss>",
+                     b"<feed><entry><title>C</title><published>20261212</published></entry></feed>",
                      b"<feed><entry><title>B</title><published>2026-12-12</published></entry></feed>"):
             item, = feeds.parse_feed(body)
             self.assertEqual(item["extra"].get("date_precision"), "day")

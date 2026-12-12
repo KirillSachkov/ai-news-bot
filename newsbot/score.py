@@ -354,3 +354,16 @@ def explain(item, source_cfg, weights, cfg=None):
         lines.append("    %s" % reason)
     lines.append("    = %.2f" % score)
     return "\n".join(lines)
+
+
+def practical_idea(item):
+    """Default archive filter only. The full archive remains available."""
+    title = item["title"]
+    if re.search(r"\b(?:alpha|nightly|canary|rc)\d*\b|\bv?\d+\.\d+\.\d+$|"
+                 r"\bhiring\b|ваканси", title, re.I):
+        return False
+    return bool(re.search(
+        r"\b(?:ai|llms?|mcp|agents?|agentic|gpt|gemini|claude|codex|cursor|ollama|rag|"
+        r"openai|anthropic|local models?|inference|prompt\w*|evals?|context window|"
+        r"ии|агент\w*|нейросет\w*|промпт\w*|контекст\w*|локальн\w* модел\w*)\b",
+        title + " " + (item.get("summary") or "")[:700], re.I))

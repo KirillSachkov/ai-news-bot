@@ -111,6 +111,21 @@ CREATE TABLE IF NOT EXISTS story_items (
 );
 CREATE INDEX IF NOT EXISTS idx_story_items_nid ON story_items(nid);
 
+CREATE TABLE IF NOT EXISTS confirmations (
+    nid INTEGER PRIMARY KEY, source TEXT NOT NULL, published TEXT NOT NULL, observed TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_confirmation_time ON confirmations(observed);
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INTEGER PRIMARY KEY, curl TEXT UNIQUE NOT NULL, snapshot TEXT NOT NULL, saved_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ideas (
+    id INTEGER PRIMARY KEY, curl TEXT UNIQUE NOT NULL, source TEXT, source_group TEXT,
+    title TEXT, url TEXT, published TEXT, discovered TEXT, summary TEXT, featured INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ideas_featured ON ideas(featured,published);
+CREATE INDEX IF NOT EXISTS idx_ideas_date ON ideas(published);
+
 CREATE TABLE IF NOT EXISTS control_events (
     url TEXT PRIMARY KEY, day TEXT NOT NULL, reference TEXT NOT NULL
 );
@@ -130,6 +145,8 @@ CREATE TABLE IF NOT EXISTS collection_runs (
 # Columns added after the first release; SQLite has no "ADD COLUMN IF NOT
 # EXISTS", so they are applied one by one and duplicates are ignored.
 MIGRATIONS = (
+    "ALTER TABLE items ADD COLUMN ready_at TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_items_url ON items(url)",
     "ALTER TABLE items ADD COLUMN curl TEXT",
     "ALTER TABLE items ADD COLUMN story_id INTEGER",
     "CREATE INDEX IF NOT EXISTS idx_items_curl ON items(curl)",
@@ -693,7 +710,21 @@ class Store:
         self.db.commit()
 
     # ---------------------------------------------------------------- weights
+    def save_for_post(self, row, adjustments):
+        with self.db:
+            added = self.db.execute("INSERT OR IGNORE INTO bookmarks(curl,snapshot,saved_at) VALUES (?,?,?)",
+                                    (canonical_url(row["url"]), json.dumps(row), utc_now()))
+            if not added.rowcount:
+                return False
+            for kind, key, delta in adjustments:
+                self._adjust_weight(kind, key, delta)
+            return True
+
     def bump_weight(self, kind, key, delta, cap=3.0):
+        with self.db:
+            self._adjust_weight(kind, key, delta, cap)
+
+    def _adjust_weight(self, kind, key, delta, cap=3.0):
         if not key:
             return
         row = self.db.execute(
@@ -709,7 +740,6 @@ class Store:
             "ON CONFLICT(kind, key) DO UPDATE SET value=excluded.value, n=excluded.n",
             (kind, key, value, n + 1),
         )
-        self.db.commit()
 
     def weights(self):
         out = {}
@@ -913,6 +943,21 @@ class Store:
                 self.db.execute("DELETE FROM story_items WHERE nid=?", (nid,))
                 self.assign_story(nid, item["title"], item.get("summary"), item["source"],
                                   item.get("source_group"), window_minutes=window_minutes)
+
+    def confirm(self, item):
+        with self.db:
+            self.db.execute("""
+                INSERT OR IGNORE INTO confirmations(nid,source,published,observed)
+                SELECT nid,?,?,? FROM items WHERE curl=? OR uid=? ORDER BY nid LIMIT 1
+            """, (item["source"], item["published"], utc_now(), canonical_url(item["url"]), item["uid"]))
+
+    def record_ready(self, rows):
+        ids = [row["nid"] for row in rows if not row.get("ready_at")]
+        if ids:
+            stamp = utc_now()
+            with self.db:
+                self.db.executemany("UPDATE items SET ready_at=? WHERE nid=? AND ready_at IS NULL",
+                                    [(stamp, nid) for nid in ids])
 
     def record_sighting(self, item, source):
         canonical = canonical_url(item.get("url"))

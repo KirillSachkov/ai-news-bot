@@ -564,6 +564,16 @@ def collect(store, sources, cfg, verbose=False):
             if restricted(dict(item, source=name, source_group=source.get("group")), cfg):
                 continue
             store.observed_item(item, source)
+            age = item_age_hours(item)
+            if (source.get("editorial_lane") == "practical" and source.get("role") != REFERENCE_ROLE
+                    and age is not None and age >= 0 and render.source_link(item.get("url"))):
+                # Isolate archival discoveries from URL/UID deduplication and the push queue.
+                with store.db:
+                    store.db.execute("""
+                        INSERT OR IGNORE INTO ideas(curl,source,source_group,title,url,published,discovered,summary,featured)
+                        VALUES (?,?,?,?,?,?,?,?,?)""", (canonical_url(item["url"]), name, source.get("group"),
+                        item["title"], item["url"], item["published"], utc_now(), item.get("summary"),
+                        scoring.practical_idea(item)))
             if not is_fresh_enough(item, cfg):
                 stats["old"] += 1
                 continue
@@ -579,6 +589,8 @@ def collect(store, sources, cfg, verbose=False):
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
                     store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)))
+                if announcement and confirmed(item, source, cfg) and source.get("role") != REFERENCE_ROLE:
+                    store.confirm(item)
                 store.record_sighting(item, name)
                 stats["seen"] += 1
                 store.backfill_links(item["uid"], (item.get("extra") or {}).get("links"))
@@ -600,6 +612,8 @@ def collect(store, sources, cfg, verbose=False):
                         print("  [!] story grouping failed nid=%s: %s" % (nid, exc))
                 if source.get("role") == REFERENCE_ROLE:
                     store.mark(nid, "signal")
+                elif announcement and confirmed(item, source, cfg):
+                    store.confirm(item)
         store.record_source_probe(name, max((i.get("published") or "" for i in items), default=""),
                                   len(items), fresh, time.monotonic()-started)
         if verbose:
@@ -1095,6 +1109,8 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
             continue
         row["_confirmed"] = announcement
         candidates.append((value, breaking, row, verdict))
+    if not dry:
+        store.record_ready(row for _, _, row, _ in candidates)
     candidates.sort(key=lambda entry: (entry[2]["_confirmed"], entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
     if live and not digest and breaking_budget and gap_breaking >= breaking_gap:

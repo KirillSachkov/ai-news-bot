@@ -171,3 +171,18 @@ class Automatic(StoreCase):
     def test_idea_setting_cannot_exceed_four(self):
         self.runner.handle_message({"chat":{"id":1}, "text":"/settings ideas_per_day 12"})
         self.assertEqual(self.runner.cfg["ideas_per_day"], 4)
+
+    def test_long_telegram_400_description_retries_as_compact_roundup(self):
+        import io
+        from urllib.error import HTTPError
+        from newsbot.telegram import Telegram
+        self.runner.tg = Telegram("offline")
+        nid = self.add("New workshop", verdict=judged(8))
+        self.store.set_url(nid, "https://example.com/" + "a"*500)
+        detail = "inline keyboard button URL '" + "x"*500 + "' is invalid: Wrong HTTP URL"
+        failure = HTTPError("https://example.com", 400, "", {}, io.BytesIO(
+            json.dumps({"ok": False, "description": detail}).encode()))
+        with patch("urllib.request.urlopen", side_effect=[failure, io.BytesIO(b'{"ok":true,"result":{}}')]) as wire:
+            self.evening()
+        self.assertEqual(wire.call_count, 2)
+        self.assertEqual(len(self.store.sent_since(1)), 1)

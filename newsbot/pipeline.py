@@ -420,7 +420,8 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
                         "ON CONFLICT(nid) DO UPDATE SET last_send_id=excluded.last_send_id, "
                         "failures=CASE WHEN repeat_failures.last_send_id=excluded.last_send_id "
                         "THEN repeat_failures.failures+excluded.failures ELSE excluded.failures END, "
-                        "last_error=excluded.last_error,ts=excluded.ts",
+                        "last_error=CASE WHEN excluded.last_error='editor budget exhausted' "
+                        "THEN repeat_failures.last_error ELSE excluded.last_error END,ts=excluded.ts",
                         (row["nid"], last_id, increment, str(exc)[:300], utc_now()))
                 store.db.commit()
                 continue
@@ -1053,13 +1054,17 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         fallback = publisher_digest or trusted and (template or (
             cfg.get("official_fallback") and degraded and not verdict
             and (announcement or row.get("score", 0) >= min_score)))
-        if announcement and cfg.get("official_fallback") and not unseen and verdict.get("verdict") == "send":
-            # A denied reservation made no request. A malformed answer or a
-            # transport failure still leaves the repeat decision unresolved.
-            fallback = bool(store.db.execute(
-                "SELECT 1 FROM repeat_failures WHERE nid=? AND last_send_id=? "
-                "AND failures=0 AND last_error='editor budget exhausted'",
-                (row["nid"], last_id)).fetchone())
+        if announcement and recent:
+            # Even without an editor, unresolved requests must wait. A denied
+            # initial reservation is the only failure that made no request.
+            failure = store.db.execute(
+                "SELECT last_send_id, failures, last_error FROM repeat_failures WHERE nid=?",
+                (row["nid"],)).fetchone()
+            if failure and (failure["failures"] or failure["last_error"] != "editor budget exhausted"):
+                reasons["waiting_repeat"] += 1
+                continue
+            if cfg.get("official_fallback") and not unseen and verdict.get("verdict") == "send":
+                fallback = bool(failure and failure["last_send_id"] == last_id)
         if require_verdict and unseen and not fallback:
             # The editor has not seen it yet, or saw it under an older profile:
             # it waits for the judge instead of slipping through on heuristics.

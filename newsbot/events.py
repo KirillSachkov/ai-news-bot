@@ -5,9 +5,9 @@ from .score import uncertain_event
 
 _DASH = str.maketrans("‐‑‒–—−", "------")
 _MODEL = re.compile(
-    r"\b(?:gpt|gemini|claude|llama|grok|qwen|deepseek|glm|mistral)"
+    r"\b(?:gpt|gemini|claude|llama|grok|qwen|deepseek|glm|mistral|nano banana)"
     r"(?:[ -](?:opus|sonnet|haiku|fable|mythos|small|large))?[ -]?v?\d+(?:\.\d+)*(?:[a-z])?"
-    r"(?:[ -](?:astra|sol|pro|flash|lite|mini|nano|max|ultra|codex|thinking|instant|preview|"
+    r"(?:[ -](?:astra|sol|neon|pro|flash|lite|mini|nano|max|ultra|codex|thinking|instant|preview|"
     r"opus|sonnet|haiku|turbo|plus|\d+b)){0,4}\b|\bclaude[ -](?:fable|mythos)(?: preview)?\b", re.I)
 _ANNOUNCE = re.compile(
     r"\b(?:introducing|introduces?|unveils?|announces?|launches|launched|releases|released|"
@@ -15,7 +15,7 @@ _ANNOUNCE = re.compile(
     r"(?:(?:our|the|new|model|модель|новую)\s+)*$", re.I)
 _CAUTION = re.compile(r"\?|\b(?:may|might|could|would|if|will|not|never|denies|expected|leaks?|"
                       r"soon|next year|delayed|planned|plans to|parody|satire|возможно|может|не|якобы)\b", re.I)
-_FOLLOWUP = re.compile(r"\b(?:how to|guide|tutorial|review|explained|benchmark|comparison|"
+_FOLLOWUP = re.compile(r"\b(?:how to|guide|tutorial|review|explained|training course|benchmark|comparison|"
                         r"outage|incident|disruption|degraded|resolved|errors|postmortem|"
                         r"как|обзор|инструкци\w*|сбой|восстанов\w*)\b", re.I)
 
@@ -26,6 +26,31 @@ _ACCESS = re.compile(
     r"(?:limits?|quotas?) (?:are |have been )?(?:increased|raised|doubled|reduced|lowered|updated)|"
     r"now available (?:for|to|on|in)|(?:expands?|expanded|opens?|opened|extends?|extended) access to|"
     r"доступн\w* (?:всем|для)|(?:повысил\w*|снизил\w*|увеличил\w*) лимит\w*)\b", re.I)
+
+
+def _model_key(name):
+    return re.sub(r"[ -]", "", name.casefold())
+
+
+_PAIR = re.compile(r"\s*(?:and|&|и|,)\s+(.+)$", re.I)
+_VARIANT = re.compile(r"(gpt[ -]?\d+(?:\.\d+)*)[ -](mini|nano|astra|sol)", re.I)
+
+
+def _bundle_names(model, after):
+    """Expand only known paired editions. Never treat arbitrary prose as a model."""
+    pair = _PAIR.fullmatch(after.rstrip(".!"))
+    if not pair:
+        return ()
+    name, other = model.group(), pair.group(1)
+    if _MODEL.fullmatch(other):
+        return name, other
+    variant = _VARIANT.fullmatch(name)
+    if variant and {variant.group(2).casefold(), other.casefold()} in ({"mini", "nano"}, {"astra", "sol"}):
+        return name, variant.group(1) + " " + other
+    if re.fullmatch(r"claude (?:fable|mythos)", name, re.I) and re.fullmatch(
+            r"(?:mythos|fable) \d+(?:\.\d+)*", other, re.I):
+        return name, "Claude " + other
+    return ()
 
 
 def identity(item):
@@ -40,17 +65,21 @@ def identity(item):
     if uncertain_event(item) or _CAUTION.search(title):
         return "tentative:" + title.casefold()
     if access:
-        return "access:" + title.casefold()
+        availability = _MODEL.sub(lambda match: _model_key(match.group()), title.casefold())
+        return "access:" + availability.replace(" is now available ", " now available ").rstrip(".!")
     if not model:
         return ""
     before, after = title[:model.start()], title[model.end():]
-    other = _MODEL.search(after)
-    if other and _ANNOUNCE.search(before) and after[:other.start()].strip() in ("and", "&", "и", ","):
-        return "bundle:" + title.casefold()
+    names = _bundle_names(model, after)
+    if names and _ANNOUNCE.search(before):
+        return "bundle:" + "+".join(sorted(_model_key(name) for name in names))
+    if model.group().casefold().startswith("nano banana ") and re.fullmatch(
+            r" and a (?:fresh )?new image experience[.!]?", after, re.I):
+        after = ""
     if ((_ANNOUNCE.search(before) or not before.strip())
             and re.match(r"^(?:$|[:,!]|\s+(?:with|to|is here|launches|released|for|from|с|от)\b|\s+- )",
                          after, re.I)):
-        return "release:" + model.group().casefold().replace("-", " ")
+        return "release:" + _model_key(model.group())
     if re.search(r"\b(?:for|для)\s+$", before, re.I):
         return ""
     return "related:" + title.casefold()
@@ -84,7 +113,7 @@ def official_copy(item, source):
                 re.match(r" (?:is here|released|launches)\b", title[model.end():], re.I)):
             return None
         headline = ("Представлена новая модель " if kind == "release" else "Представлены новые модели ") + (
-            model.group() if kind == "release" else " и ".join(m.group() for m in _MODEL.finditer(title)))
+            model.group() if kind == "release" else " и ".join(_bundle_names(model, title[model.end():])))
     else:
         return None
     return [headline, "На сайте %s опубликован анонс «%s»." % (link.hostname, title)]

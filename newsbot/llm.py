@@ -366,7 +366,13 @@ class DeepSeek:
             })
         last_error = None
         for attempt in range(3):
-            reservation = self.reserve_request(messages, schedule_priority) if self.provider == "aitunnel" else None
+            try:
+                reservation = self.reserve_request(messages, schedule_priority) if self.provider == "aitunnel" else None
+            except LLMError as exc:
+                # A denied retry cannot undo the failed request already made.
+                if last_error:
+                    raise LLMError(last_error) from exc
+                raise
             try:
                 with urllib.request.urlopen(request, timeout=remaining_timeout(self.timeout)) as response:
                     body = json.loads(read_body(response, self.timeout).decode("utf-8", "replace"))

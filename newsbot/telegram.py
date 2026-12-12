@@ -51,10 +51,10 @@ class Telegram:
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:
-                    detail = exc.read().decode("utf-8", "replace")[:200]
+                    detail = exc.read(65536).decode("utf-8", "replace")
                 except Exception:
                     pass
-                last_error = "HTTP %s %s" % (exc.code, detail)
+                last_error = "HTTP %s %s" % (exc.code, detail[:200])
                 if method == "sendMessage" and exc.code == 400 and any(
                         reason in detail.lower() for reason in (
                             "can't parse entities", "message is too long", "message text is empty",

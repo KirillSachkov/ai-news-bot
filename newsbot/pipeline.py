@@ -952,7 +952,7 @@ def is_breaking_now(value, base_value, row, cfg, weights, stats, age, verdict):
     return confirmed and base_value >= float(cfg.get("breaking_corroborated_score", 8.0))
 
 
-def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=False, ordinary=True):
+def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=False, ordinary=True, automatic=False, evening=False):
     """Pick the items to deliver right now under the anti-spam budget.
 
     Makes no network calls: it runs in the Telegram thread. With dry=True
@@ -990,7 +990,8 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
     if live:
         remaining = max(0, max_per_day - _sends_last_day(store, "news") - _sends_last_day(store, "digest"))
         if digest:
-            normal_budget = min(remaining, int(cfg.get("digest_items", 5)))
+            normal_budget = (min(4, int(cfg.get("evening_items", 0))) if evening else
+                             min(remaining, int(cfg.get("digest_items", 5))))
         else:
             ordinary_hour = sum(row.get("kind") in ("news", "digest") for row in hour_sends)
             normal_budget = min(remaining, int(ordinary), max(0, max_per_hour - ordinary_hour))
@@ -1109,6 +1110,8 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         only_digest = digest_only(row, mode) or publisher_digest
         if mode == "less" or only_digest:
             breaking = False
+        if evening and (mode == "less" or breaking or (verdict and verdict.get("verdict") != "send")):
+            continue
         if live and not digest and only_digest:
             continue
         if not render.article_copy(row, verdict):
@@ -1120,6 +1123,15 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         store.record_ready(row for _, _, row, _ in candidates)
     candidates.sort(key=lambda entry: (entry[2]["_confirmed"], entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
+    if (automatic and live and not digest and cfg.get("ideas_per_day")
+            and store.delivery_slot_available("idea", cfg)):
+        for _, breaking, row, verdict in candidates:
+            source = index.get(row["source"], {})
+            row["_idea"] = bool(not breaking and verdict and verdict.get("verdict") == "send"
+                                and priority(user_rules, row) != "less"
+                                and (source.get("editorial_lane") == "practical" or verdict.get("rubric") == "tool")
+                                and scoring.practical_idea(row))
+        candidates.sort(key=lambda entry: entry[2]["_idea"], reverse=True)
     if live and not digest and breaking_budget and gap_breaking >= breaking_gap:
         candidates.sort(key=lambda entry: entry[1], reverse=True)
     # One of several digest places can surface a significant adjacent topic.
@@ -1150,6 +1162,8 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
             if gap_breaking < breaking_gap and not force:
                 continue
             lane = "breaking"
+        elif row.get("_idea"):
+            lane = "idea"
         elif normal_budget > 0:
             # A breaking story that finds its lane spent still competes for an
             # ordinary slot instead of being dropped on the floor.

@@ -30,6 +30,7 @@ from .store import Store, utc_now
 
 HELP = (
     "Новости приходят автоматически. Оцени их кнопками или сохрани через «Напишу пост»."
+    "\nКейсы приходят с идеями для постов. Вечером собираю пропущенные сюжеты в одно сообщение."
     "\n/feed – все новости и фильтр «Мои темы»"
     "\n/ideas – архив практических идей · /saved – для постов"
     "\n/digest – подборка · /last – история"
@@ -70,6 +71,7 @@ class Runner:
         self.next_fetch = 0.0
         self.next_fast = 0.0
         self._wake = threading.Event()
+        self._next_evening = 0
         self._digest_requested = threading.Event()
         self._digest_busy = False
         self._results = queue.Queue()
@@ -224,6 +226,9 @@ class Runner:
             if kind != "digest":
                 row = pipeline.resolve_article_link(self.store, row, self.verbose)
             text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
+            if text and kind == "idea":
+                silent = True
+                text = "💡 <b>Идея для поста</b>\n\n" + text + "\n\n" + reader.angle(row)
             if not text:
                 self.store.finish_digest(False, discard="pending")
                 continue
@@ -240,9 +245,63 @@ class Runner:
             self.store.finish_digest(True)
             sent += 1
 
-    def scheduled_digest(self):
-        if self.cfg.get("ordinary_interval_seconds") or not self.cfg.get("digest_mode") or self.is_paused() or not self.store.kv_get("bootstrap_done"):
+    def evening_roundup(self):
+        from .telegram import InvalidCard, RejectedMessage
+        now = datetime.now(reader.LOCAL)
+        day = now.date().isoformat()
+        if (not self.cfg.get("evening_items") or now.hour < self.cfg.get("evening_hour", 20)
+                or self.store.kv_get("last_digest_day") == day or self.store.kv_get("digest_queue")
+                or self.store.kv_get("digest_inflight") or time.monotonic() < self._next_evening):
             return
+        self._next_evening = time.monotonic() + 300
+        last_id = self.store.last_send_id()
+        selected = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, digest=True, evening=True)
+        lines = ["🌙 <b>Вечерняя подборка · %s</b>" % now.strftime("%d.%m")]
+        rows, buttons, titles = [], [], []
+        for _, _, row in selected:
+            copy = render.article_copy(row, pipeline.get_verdict(self.store, row["nid"]))
+            link = render.source_link(row["url"])
+            if not copy or not link or pipeline.too_old_to_send(row, self.cfg):
+                continue
+            number = str(len(rows)+1) + ". "
+            title, paragraphs = copy
+            titles.append(title)
+            detail = paragraphs[0] if len(paragraphs[0]) <= 220 else ""
+            line = "<b>" + number + render.esc(title) + "</b>"
+            if detail:
+                line += "\n" + render.esc(detail)
+            button = [render.save_button(row["nid"], number)]
+            if len(link) > 400:
+                button.append({"text":"Источник", "url":row["url"]})
+            else:
+                line += "\n" + link
+            rows.append(row)
+            lines.append(line)
+            buttons.append(button)
+        if not self.store.reserve_digest(rows, day, kind="evening", last_send_id=last_id):
+            return
+        try:
+            try:
+                self.tg.send_message(self.chat_id, "\n\n".join(lines),
+                                     keyboard={"inline_keyboard":buttons}, silent=True)
+            except InvalidCard:
+                # A definite rejection permits a compact retry without URL buttons or anchors.
+                plain = [lines[0]]
+                for number, (row, title) in enumerate(zip(rows, titles), 1):
+                    source = row["url"] if len(row["url"].encode("utf-16-le")) <= 1000 else "Источник через /saved"
+                    plain.append("%d. %s\n%s" % (number, render.esc(title), render.esc(source)))
+                self.tg.send_message(self.chat_id, "\n\n".join(plain),
+                                     keyboard={"inline_keyboard":[[b[0]] for b in buttons]}, silent=True)
+        except RejectedMessage:
+            self.store.finish_digest(False)
+            raise
+        self.store.finish_digest(True)
+
+    def scheduled_digest(self):
+        if not self.chat_id or not self.cfg.get("digest_mode") or self.is_paused() or not self.store.kv_get("bootstrap_done"):
+            return
+        if self.cfg.get("ordinary_interval_seconds"):
+            return self.evening_roundup()
         now = datetime.now(timezone(timedelta(hours=3)))
         day = now.date().isoformat()
         if self.store.kv_get("digest_queue") or (now.hour >= self.cfg.get("digest_hour_msk", 19)
@@ -267,14 +326,15 @@ class Runner:
             if self.store.kv_get("digest_inflight"):
                 return 0
             due = self.ordinary_due()
-            if due:
-                self.store.kv_set("next_ordinary_check", time.time() + interval)
             last_send_id = self.store.last_send_id()
-            chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, ordinary=due)
+            chosen = pipeline.select_due(self.store, self.sources, self.cfg, llm=self.llm, ordinary=due, automatic=True)
+            if due and not (chosen and chosen[0][2].get("_idea")):
+                self.store.kv_set("next_ordinary_check", time.time() + interval)
             if not chosen:
                 return 0
             _, breaking, row = chosen[0]
-            if self.store.reserve_digest([row], kind="breaking" if breaking else "news", last_send_id=last_send_id):
+            kind = "breaking" if breaking else "idea" if row.get("_idea") else "news"
+            if self.store.reserve_digest([row], kind=kind, last_send_id=last_send_id):
                 return self.send_reserved()
             return 0
         chosen = pipeline.select_due(self.store, self.sources, self.cfg, force=force,
@@ -396,6 +456,8 @@ class Runner:
             limits = dict(LIMITS)
             if self.cfg.get("ordinary_interval_seconds"):
                 del limits["digest_hour_msk"]
+                limits.update(ideas_per_day=("Идеи", 0, 4), evening_items=("Вечером", 0, 4),
+                              evening_hour=("Час UTC+8", 0, 23))
             args = text.split()[1:]
             saved = json.loads(self.store.kv_get("delivery_settings", "{}"))
             if len(args) == 2 and args[0] in limits and re.fullmatch("[0-9]{1,2}", args[1]):
@@ -404,6 +466,7 @@ class Runner:
                     saved[args[0]] = int(args[1])
                     self.store.kv_set("delivery_settings", json.dumps(saved))
                     self.cfg.update(saved)
+                    self._next_evening = 0
             lines = ["Доставка приостановлена" if self.is_paused() else "Доставка включена",
                      "Лимиты за 24 часа и размер подборки. /settings параметр число"]
             rows = [[("Возобновить", "/resume")] if self.is_paused() else

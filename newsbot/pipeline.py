@@ -5,7 +5,7 @@ This is the part that decides what actually reaches the operator. It encodes the
 
   * an editorial judge: the free heuristic ranks everything and shortlists, the
     LLM decides whether an item fits the reference channels (editorial.md) and
-    writes the draft; with the LLM enabled nothing unjudged is ever delivered;
+    writes the draft; bounded publisher templates cover editor outages;
   * hard budgets per hour and per day plus a minimum gap between messages, and
     a smaller breaking lane for the story of the day;
   * repeat control on three levels: story clusters, a cheap match against what
@@ -25,7 +25,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import feeds, render, score as scoring, x_sources, http
+from . import events as headlines, feeds, render, score as scoring, x_sources, http
 from .store import _COMMON_ENTITIES, canonical_url, entity_tokens, outlet_name, title_key, utc_now  # noqa: F401
 
 REFERENCE_ROLE = "reference"
@@ -210,6 +210,7 @@ def recent_entry(row, verdict):
         "story_id": row.get("story_id"),
         "title": row.get("title") or "",
         "title_ru": str(verdict.get("title_ru") or ""),
+        "identity": headlines.identity(row),
         "event": event_tokens(verdict.get("event")),
         "entities": entity_tokens(row.get("title"), str(verdict.get("title_ru") or "")),
     }
@@ -266,6 +267,10 @@ def matches_recent(row, verdict, recent):
             continue
         if mine["story_id"] and other["story_id"] == mine["story_id"]:
             return other
+        if mine["identity"] and other.get("identity"):
+            if mine["identity"] == other["identity"]:
+                return other
+            continue
         if _names_nothing_new(mine_event, other["event"] - _EVENT_VERBS):
             return other
         rare = (mine["entities"] & other["entities"]) - _COMMON_ENTITIES
@@ -303,6 +308,14 @@ def digest_only(row, mode):
     return mode == "digest" or scoring.uncertain_event(row) or headline_tip
 
 
+def confirmed(row, source, cfg):
+    age = item_age_hours(row)
+    return (age is not None and -float(cfg.get("future_tolerance_minutes", 15))/60 <= age
+            <= float(cfg.get("max_age_hours", 6))
+            and (row.get("extra") or {}).get("freshness_basis") not in ("discovery", "interest_growth")
+            and bool(headlines.official_copy(row, source)))
+
+
 def schedule_priority(row, cfg, user_rules):
     from .preferences import priority
     if not scoring.model_schedule_report(row) or priority(user_rules, row) in ("less", "digest"):
@@ -313,13 +326,23 @@ def schedule_priority(row, cfg, user_rules):
             (row.get("extra") or {}).get("freshness_basis") not in ("discovery", "interest_growth"))
 
 
+def fresh_candidates(store, limit):
+    rows = store.pending(limit=limit, order="fresh")
+    if len(rows) == limit:
+        ids = {row["nid"] for row in rows}
+        rows.extend(row for row in store.pending(limit=limit, order="announcements")
+                    if row["nid"] not in ids)
+    return rows
+
+
 def delivery_candidates(store, cfg):
     limit = int(cfg.get("pending_scan_limit", 300))
     ranked = store.pending(limit=limit)
     if len(ranked) == limit:
         ranked_ids = {row["nid"] for row in ranked}
-        ranked.extend(row for row in store.pending(limit=limit, order="fresh")
-                      if row["nid"] not in ranked_ids and scoring.model_schedule_report(row))
+        ranked.extend(row for row in fresh_candidates(store, limit)
+                      if row["nid"] not in ranked_ids and
+                      (scoring.model_schedule_report(row) or (row.get("extra") or {}).get("announcement")))
     return ranked
 
 
@@ -340,8 +363,9 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
     last_id = store.last_send_id()
     min_score = float(cfg.get("min_score", 7.0))
 
-    from .preferences import rules
+    from .preferences import rules, priority
     user_rules = rules(store)
+    index = source_index(sources)
     candidates = []
     attempts = {r["nid"]: dict(r) for r in store.db.execute(
         "SELECT nid,failures,ts FROM repeat_failures WHERE last_send_id=?", (last_id,))}
@@ -361,12 +385,15 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
         if value >= min_score and not matches_recent(row, verdict, recent):
             row["_schedule_priority"] = verdict.get("verdict") == "send" and schedule_priority(row, cfg, user_rules)
-            if not priority_only or row["_schedule_priority"]:
+            row["_confirmed"] = (confirmed(row, index.get(row["source"], {}), cfg)
+                                 and priority(user_rules, row) not in ("less", "digest"))
+            if not priority_only or row["_schedule_priority"] or row["_confirmed"]:
                 candidates.append((value, row, verdict))
     # Try unseen candidates first, then the oldest failed attempt. Network
     # failures stay unknown without monopolizing every subsequent cycle.
     candidates.sort(key=lambda entry: (
-        not entry[1]["_schedule_priority"], attempts.get(entry[1]["nid"], {}).get("ts", ""), -entry[0]))
+        not entry[1]["_schedule_priority"], not entry[1]["_confirmed"],
+        attempts.get(entry[1]["nid"], {}).get("ts", ""), -entry[0]))
 
     calls = 0
     started = time.monotonic()
@@ -381,7 +408,7 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
             calls += 1
             try:
                 with http.request_budget(remaining):
-                    index = llm.same_story(row, verdict, recent)
+                    duplicate_index = llm.same_story(row, verdict, recent)
             except Exception as exc:
                 if not is_item_fault(exc):
                     store.kv_set("editor_unavailable_at", utc_now())
@@ -397,8 +424,8 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
                         (row["nid"], last_id, increment, str(exc)[:300], utc_now()))
                 store.db.commit()
                 continue
-            if index is not None and 0 <= index < len(recent):
-                other = recent[index]
+            if duplicate_index is not None and 0 <= duplicate_index < len(recent):
+                other = recent[duplicate_index]
         save_repeat_state(store, row["nid"], last_id, other["nid"] if other else None)
         store.db.execute("DELETE FROM repeat_failures WHERE nid=?", (row["nid"],))
         store.db.commit()
@@ -544,11 +571,14 @@ def collect(store, sources, cfg, verbose=False):
                 stats["undated"] += 1
             item["source"] = name
             item["source_group"] = source.get("group")
+            announcement = headlines.official_copy(item, source)
+            if announcement:
+                item["extra"] = dict(item.get("extra") or {}, announcement=announcement)
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
-                if source.get("type") == "rss" and (scoring.model_schedule_report(item) or
+                if source.get("type") == "rss" and (source.get("official") or scoring.model_schedule_report(item) or
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
-                    store.adopt_publisher_copy(item)
+                    store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)))
                 store.record_sighting(item, name)
                 stats["seen"] += 1
                 store.backfill_links(item["uid"], (item.get("extra") or {}).get("links"))
@@ -601,8 +631,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     weights = store.weights() if cfg.get("learning", True) else {}
     # Ordered by discovery, not by score: an unscored row carries score 0 and
     # would otherwise sit at the bottom of a score-ordered page forever.
-    pending = store.pending(limit=int(cfg.get("pending_scan_limit", 300)),
-                            order="fresh")
+    pending = fresh_candidates(store, int(cfg.get("pending_scan_limit", 300)))
     if fast:
         max_llm = int(cfg.get("llm_fast_max_per_cycle", 4))
         llm_floor = float(cfg.get("llm_fast_floor", 6.0))
@@ -674,6 +703,19 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 eligible.append(row)
         else:
             remember_ready(row, verdict)
+    if live:
+        # Keep every report as evidence, but offer one carrier per story per pass.
+        representatives = {}
+        for row in eligible:
+            story = row.get("story_id") or row["uid"]
+            if row.get("story_id") and store.story_stats(story)["sent_nid"]:
+                continue
+            if story in ready_stories and ready_stories[story] >= evidence(row):
+                continue
+            strength = (confirmed(row, index.get(row["source"], {}), cfg), evidence(row), row["score"])
+            if story not in representatives or strength > representatives[story][0]:
+                representatives[story] = (strength, row)
+        eligible = sorted((row for _, row in representatives.values()), key=lambda r: r["score"], reverse=True)
     floor = float(cfg.get("practical_min_heuristic", 2.5))
     practical = [r for r in eligible if r["score"] >= floor and
                  index.get(r["source"], {}).get("editorial_lane") == "practical"]
@@ -697,7 +739,12 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
             row["_schedule_priority"] = True
             ordered.append(row)
             break
-    schedule_waiting = bool(ordered)
+    for row in eligible:
+        if (confirmed(row, index.get(row["source"], {}), cfg)
+                and priority(user_rules, row) not in ("less", "digest")
+                and not story_view(store, row.get("story_id"), references)["sent_nid"]):
+            ordered.append(row)
+    priority_waiting = bool(ordered)
     ids = {row["nid"] for row in ordered}
     while any(lanes):
         for lane in lanes[turn:] + lanes[:turn]:
@@ -716,7 +763,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
         repeat_calls = 0
         if (cfg.get("editor_pacing_burst") and int(cfg.get("llm_repeat_checks_per_cycle", 6)) > 0
                 and recent_sent(store, cfg)):
-            repeat_calls = check_repeats(store, sources, cfg, llm, limit=1, priority_only=schedule_waiting)
+            repeat_calls = check_repeats(store, sources, cfg, llm, limit=1, priority_only=priority_waiting)
         for row in ordered:
             previous = ready_stories.get(row.get("story_id"))
             if previous is not None and previous >= evidence(row):
@@ -984,8 +1031,21 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
                             and scoring.event_topic(row) and render.publisher_excerpt(row)
                             and row.get("score", 0) >= float(cfg.get("practical_min_heuristic", 2.5))
                             and freshness_age(row) is not None and priority(user_rules, row) != "less")
-        fallback = publisher_digest or trusted and (template or (cfg.get("official_fallback") and degraded
-                                and row.get("score", 0) >= min_score))
+        mode = priority(user_rules, row)
+        announcement = confirmed(row, source_cfg, cfg) and mode != "less"
+        if (row.get("extra") or {}).get("announcement") and not verdict and (
+                not announcement or not cfg.get("official_fallback")):
+            continue
+        fallback = publisher_digest or trusted and (template or (
+            cfg.get("official_fallback") and degraded and not verdict
+            and (announcement or row.get("score", 0) >= min_score)))
+        if announcement and cfg.get("official_fallback") and not unseen and verdict.get("verdict") == "send":
+            # A denied reservation made no request. A malformed answer or a
+            # transport failure still leaves the repeat decision unresolved.
+            fallback = bool(store.db.execute(
+                "SELECT 1 FROM repeat_failures WHERE nid=? AND last_send_id=? "
+                "AND failures=0 AND last_error='editor budget exhausted'",
+                (row["nid"], last_id)).fetchone())
         if require_verdict and unseen and not fallback:
             # The editor has not seen it yet, or saw it under an older profile:
             # it waits for the judge instead of slipping through on heuristics.
@@ -999,8 +1059,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
             continue
         base = base_score(row, store, cfg, verdict=verdict)
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
-        mode = priority(user_rules, row)
-        if template or publisher_digest:
+        if template or publisher_digest or (announcement and not verdict and cfg.get("official_fallback")):
             value = max(value, min_score)
         if value < min_score:
             reasons["below_threshold"] += 1
@@ -1009,14 +1068,14 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
             if not dry:
                 store.mark(row["nid"], "duplicate")
             continue
-        if editor_on and recent and not fallback:
+        if recent and not template:
             state = repeat_state(store, row["nid"], last_id)
-            if state is None:
+            if state is None and editor_on and not fallback:
                 # The collection thread has not asked the editor since the last
                 # delivery; the item waits for the next cycle.
                 reasons["waiting_repeat"] += 1
                 continue
-            if state[0] == "repeat":
+            if state and state[0] == "repeat":
                 if not dry:
                     store.mark(row["nid"], "duplicate")
                 continue
@@ -1024,7 +1083,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         breaking = is_breaking_now(value, base, row, cfg, weights, stats, age, verdict)
         if verdict and not unseen and verdict.get("verdict") == "send" and schedule_priority(row, cfg, user_rules):
             breaking = True
-        if (template or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
+        if (template or announcement or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True
         only_digest = digest_only(row, mode) or publisher_digest
         if mode == "less" or only_digest:
@@ -1034,8 +1093,9 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         if not render.article_copy(row, verdict):
             reasons["waiting_copy"] = reasons.get("waiting_copy", 0) + 1
             continue
+        row["_confirmed"] = announcement
         candidates.append((value, breaking, row, verdict))
-    candidates.sort(key=lambda entry: (entry[0], entry[2].get("discovered") or ""),
+    candidates.sort(key=lambda entry: (entry[2]["_confirmed"], entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
     if live and not digest and breaking_budget and gap_breaking >= breaking_gap:
         candidates.sort(key=lambda entry: entry[1], reverse=True)
@@ -1059,8 +1119,9 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         # Belt and braces: clustering handles the cross-language case, this
         # catches near-identical headlines that never shared a proper name. Not
         # marked: the item it repeats is only chosen, not delivered yet.
-        if not (row.get("extra") or {}).get("price_change") and (similar_to_any(row.get("title") or "", chosen_titles) or \
-                matches_recent(row, verdict, chosen_entries)):
+        similar = not headlines.identity(row) and similar_to_any(row.get("title") or "", chosen_titles)
+        if not (row.get("extra") or {}).get("price_change") and (
+                similar or matches_recent(row, verdict, chosen_entries)):
             continue
         if breaking and breaking_budget > 0:
             if gap_breaking < breaking_gap and not force:

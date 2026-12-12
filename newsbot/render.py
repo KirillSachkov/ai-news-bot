@@ -134,6 +134,10 @@ def article_copy(item, verdict=None):
                 paragraphs.append(" ".join(sentences))
         if uncertain and _CLAIM.search(title) and not _TENTATIVE.search(title):
             return None
+    announcement = (item.get("extra") or {}).get("announcement")
+    if not verdict and announcement and not uncertain:
+        title, paragraph = announcement
+        paragraphs = [paragraph]
     if not paragraphs:
         fallback = source_copy(item, uncertain)
         if not fallback:

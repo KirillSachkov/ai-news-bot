@@ -411,7 +411,11 @@ class Store:
         ranking by score buries them behind everything already scored and, on a
         long queue, they would never be looked at at all.
         """
-        if order == "fresh":
+        if order == "announcements":
+            sql = ("SELECT * FROM items WHERE status='pending' "
+                   "AND json_extract(extra, '$.announcement') IS NOT NULL "
+                   "ORDER BY discovered DESC, nid DESC LIMIT ?")
+        elif order == "fresh":
             sql = ("SELECT * FROM items WHERE status='pending' "
                    "ORDER BY COALESCE(json_extract(extra, '$.freshness_at'),discovered) DESC, nid DESC LIMIT ?")
         else:
@@ -779,9 +783,13 @@ class Store:
         """
         # Title plus the opening of the summary: a full abstract adds dozens
         # of generic technical words that drown the identifying names.
+        from .events import identity
+        event = identity({"title": title, "summary": summary})
         entities = entity_tokens(title, (summary or "")[:300])
         signature = " ".join(sorted(
             w for w in re.findall(r"[a-zа-яё0-9]{3,}", (title or "").lower())))
+        if event:
+            signature = "@" + event
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(minutes=window_minutes)).isoformat(timespec="seconds")
 
@@ -793,6 +801,11 @@ class Store:
 
             best_id, best_rank = None, 0.0
             for row in rows:
+                if event or (row["signature"] or "").startswith("@"):
+                    if signature == row["signature"]:
+                        best_id = row["story_id"]
+                        break
+                    continue
                 try:
                     core = set(json.loads(row["entities"] or "[]"))
                 except ValueError:
@@ -872,7 +885,7 @@ class Store:
             "first_seen": head["first_seen"] if head else None,
         }
 
-    def adopt_publisher_copy(self, item):
+    def adopt_publisher_copy(self, item, window_minutes=360):
         """Prefer the publisher's dated text to a pending community submission of its URL."""
         canonical = canonical_url(item.get("url"))
         if not canonical or not item.get("published"):
@@ -880,21 +893,26 @@ class Store:
         with self._lock, self.db:
             eligible = """source_group='community' AND sent_at IS NULL AND feedback IS NULL
                           AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""
-            row = self.db.execute("SELECT nid FROM items WHERE curl=? AND " + eligible,
+            row = self.db.execute("SELECT nid,source FROM items WHERE curl=? AND " + eligible,
                                   (canonical,)).fetchone()
             if not row:
                 return
             nid = row["nid"]
             updated = self.db.execute("""
-                UPDATE OR IGNORE items SET uid=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
+                UPDATE OR IGNORE items SET uid=?,url=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
                                            status='pending',score=0
-                WHERE nid=? AND """ + eligible, (item["uid"], item["source"], item.get("source_group"), item["title"],
+                WHERE nid=? AND """ + eligible, (item["uid"], item["url"], item["source"], item.get("source_group"), item["title"],
                   item.get("summary") or "", item["published"], json.dumps(item.get("extra") or {}), nid))
             if updated.rowcount:
                 # A previously judged HN headline has different evidence; its
                 # verdict and repeat checks must not mask the publisher's copy.
                 for table in ("verdicts", "dedup_checks", "judge_failures", "repeat_failures"):
                     self.db.execute("DELETE FROM " + table + " WHERE nid=?", (nid,))
+
+                self.db.execute("INSERT OR IGNORE INTO sightings VALUES (?,?,?)", (nid, row["source"], utc_now()))
+                self.db.execute("DELETE FROM story_items WHERE nid=?", (nid,))
+                self.assign_story(nid, item["title"], item.get("summary"), item["source"],
+                                  item.get("source_group"), window_minutes=window_minutes)
 
     def record_sighting(self, item, source):
         canonical = canonical_url(item.get("url"))

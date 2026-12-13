@@ -215,10 +215,13 @@ class SourceExpansion(StoreCase):
                 nid = row["nid"]
                 pipeline.rerank_pending(self.store, sources, cfg)
                 self.assertEqual(self.status(nid), "stale" if hour == 16 else "pending")
-                self.collect("openai_news", f"""<rss><channel><item><title>{title}</title>
+                summary = "The new model is available today through the API."
+                self.collect("openai_news", f"""<rss><channel><item><title>{title.replace('-', '‑')}</title>
+                    <description>{summary}</description>
                     <link>https://openai.com{path}</link><pubDate>{stamp}</pubDate></item></channel></rss>""")
                 corrected = self.store.item(nid)
                 self.assertEqual(corrected["published"], stamp)
+                self.assertEqual(corrected["summary"], summary)
                 self.assertNotIn("date_precision", corrected["extra"])
                 editor = FakeJudge(error="editor budget exhausted")
                 pipeline.rerank_pending(self.store, sources, cfg, editor, fast=True)
@@ -262,3 +265,23 @@ class SourceExpansion(StoreCase):
                 <link>https://openai.com/index/yesterday/</link><pubDate>2026-12-13T00:00:00Z</pubDate>
                 </item></channel></rss>""")
             self.assertEqual(self.store.item(row["nid"])["published"], "2026-12-12T00:00:00+00:00")
+
+    def test_refined_time_preserves_reviewed_evidence_and_unrelated_abstracts(self):
+        from datetime import datetime, timezone
+        from test_editorial import judged
+        with patch.object(pipeline, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 12, 4, tzinfo=timezone.utc)
+            for case in ("reviewed", "different-title", "existing"):
+                path = f"/index/{case}/"
+                self.collect("openai_listing", f'<a href="{path}">Introducing GPT-7<time datetime="2026-12-12"></time></a>')
+                row = next(r for r in self.store.pending() if r["url"].endswith(path))
+                if case == "reviewed":
+                    pipeline.set_verdict(self.store, row["nid"], judged(8))
+                if case == "existing":
+                    self.store.db.execute("UPDATE items SET summary='Original' WHERE nid=?", (row["nid"],))
+                    self.store.db.commit()
+                model = "GPT-8" if case == "different-title" else "GPT-7"
+                self.collect("openai_news", f"""<rss><channel><item><title>Introducing {model}</title>
+                    <description>Fresh abstract</description><link>https://openai.com{path}</link>
+                    <pubDate>2026-12-12T03:59:00Z</pubDate></item></channel></rss>""")
+                self.assertEqual(self.store.item(row["nid"])["summary"], "Original" if case == "existing" else "")

@@ -64,9 +64,13 @@ def _bundle_names(model, after):
     return ()
 
 
+def normalized_title(title):
+    return " ".join((title or "").translate(_DASH).split())
+
+
 def identity(item):
     """Typed keys never participate in loose entity or word-set matching."""
-    title = " ".join((item.get("title") or "").translate(_DASH).split())
+    title = normalized_title(item.get("title"))
     model = _MODEL.search(title)
     access = _ACCESS.search(title)
     if not (model or access or re.search(r"\b(outage|incident|disruption|degraded|resolved|сбой)\b", title, re.I)):
@@ -111,7 +115,7 @@ def official_copy(item, source):
     if (link.scheme != "https" or not link.hostname or link.username
             or link.hostname.removeprefix("www.") != (feed.hostname or "").removeprefix("www.")):
         return None
-    title = " ".join((item.get("title") or "").translate(_DASH).split())
+    title = normalized_title(item.get("title"))
     if len(title) > 180 or len(title.split()) > 25 or re.search(r"https?://|[<>]|\.\.\.|…", title):
         return None
     kind = identity(item).partition(":")[0]

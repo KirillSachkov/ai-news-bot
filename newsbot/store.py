@@ -326,6 +326,8 @@ class Store:
         # from blocking the writer, and the busy timeout absorbs the rest.
         self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        from .events import normalized_title
+        self.db.create_function("normalized_title", 1, normalized_title, deterministic=True)
         self.db.create_function("outlet_group", 2, outlet_group, deterministic=True)
         self.db.create_function("outlet", 1, outlet_name, deterministic=True)
         self._lock = threading.RLock()
@@ -998,12 +1000,17 @@ class Store:
                 # keep its story, verdict, repeat decisions and delivery state.
                 if (item.get("extra") or {}).get("date_precision") != "day":
                     corrected = self.db.execute("""
-                        UPDATE items SET published=?,extra=json_remove(extra,'$.date_precision'),status='pending'
+                        UPDATE items SET published=?,extra=json_remove(extra,'$.date_precision'),status='pending',
+                            summary=CASE WHEN coalesce(summary,'')=''
+                                          AND normalized_title(title)=normalized_title(?)
+                                          AND NOT EXISTS (SELECT 1 FROM verdicts WHERE nid=items.nid)
+                                         THEN ? ELSE summary END
                         WHERE curl=? AND sent_at IS NULL AND feedback IS NULL AND status IN ('pending','stale')
                           AND json_extract(extra,'$.announcement') IS NOT NULL
                           AND json_extract(extra,'$.date_precision')='day'
                           AND published=? || 'T00:00:00+00:00'
-                    """, (item["published"], canonical, item["published"][:10]))
+                    """, (item["published"], item["title"], item.get("summary") or "",
+                          canonical, item["published"][:10]))
                     if corrected.rowcount:
                         self.db.execute("""
                             UPDATE confirmations SET published=? WHERE nid IN

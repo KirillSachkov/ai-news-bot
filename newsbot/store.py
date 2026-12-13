@@ -1002,15 +1002,15 @@ class Store:
                     corrected = self.db.execute("""
                         UPDATE items SET published=?,extra=json_remove(extra,'$.date_precision'),status='pending',
                             summary=CASE WHEN coalesce(summary,'')=''
-                                          AND normalized_title(title)=normalized_title(?)
                                           AND NOT EXISTS (SELECT 1 FROM verdicts WHERE nid=items.nid)
                                          THEN ? ELSE summary END
                         WHERE curl=? AND sent_at IS NULL AND feedback IS NULL AND status IN ('pending','stale')
+                          AND normalized_title(title)=normalized_title(?)
                           AND json_extract(extra,'$.announcement') IS NOT NULL
                           AND json_extract(extra,'$.date_precision')='day'
                           AND published=? || 'T00:00:00+00:00'
-                    """, (item["published"], item["title"], item.get("summary") or "",
-                          canonical, item["published"][:10]))
+                    """, (item["published"], item.get("summary") or "", canonical,
+                          item["title"], item["published"][:10]))
                     if corrected.rowcount:
                         self.db.execute("""
                             UPDATE confirmations SET published=? WHERE nid IN

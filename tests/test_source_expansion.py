@@ -284,4 +284,7 @@ class SourceExpansion(StoreCase):
                 self.collect("openai_news", f"""<rss><channel><item><title>Introducing {model}</title>
                     <description>Fresh abstract</description><link>https://openai.com{path}</link>
                     <pubDate>2026-12-12T03:59:00Z</pubDate></item></channel></rss>""")
-                self.assertEqual(self.store.item(row["nid"])["summary"], "Original" if case == "existing" else "")
+                corrected = self.store.item(row["nid"])
+                self.assertEqual(corrected["summary"], "Original" if case == "existing" else "")
+                self.assertEqual(corrected["published"], row["published"] if case == "different-title"
+                                 else "2026-12-12T03:59:00+00:00")

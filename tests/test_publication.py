@@ -56,3 +56,11 @@ class Posts(StoreCase):
             with self.assertRaisesRegex(LLMError, "incomplete publication copy"):
                 editor.judge(item)
         self.assertIsNone(editor.cached(editor.profile_tag + "|article:test"))
+
+    def test_brief_prioritizes_developer_guides_and_grounded_launch_copy(self):
+        from newsbot.llm import DeepSeek
+        brief = DeepSeek(store=self.store, profile="Фокус на агентах").system_prompt()
+        self.assertIn("гайд", brief)
+        self.assertIn("способ проверки", brief)
+        self.assertIn("условия доступа", brief)
+        self.assertNotIn("за последние двое суток", brief)

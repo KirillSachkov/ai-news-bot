@@ -63,7 +63,7 @@ class ClaudeDevTest(unittest.TestCase):
         after = self.store.pending()[0]
         self.assertEqual((after['published'], after['discovered']),
                          (before['published'], before['discovered']))
-        self.assertFalse(pipeline.too_old_to_send(before, CFG))
+        self.assertTrue(pipeline.too_old_to_send(before, CFG))
         class ExpiredClock(Clock):
             @classmethod
             def now(cls, tz=None):

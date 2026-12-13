@@ -225,6 +225,9 @@ class Runner:
                 silent = True
             if kind != "digest":
                 row = pipeline.resolve_article_link(self.store, row, self.verbose)
+                if pipeline.too_old_to_send(row, self.cfg):
+                    self.store.finish_digest(False, discard="stale")
+                    continue
             text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
             if text and kind == "idea":
                 silent = True
@@ -286,6 +289,9 @@ class Runner:
                                      keyboard={"inline_keyboard":buttons}, silent=True)
             except InvalidCard:
                 # A definite rejection permits a compact retry without URL buttons or anchors.
+                if any(pipeline.too_old_to_send(row, self.cfg) for row in rows):
+                    self.store.finish_digest(False)
+                    return
                 plain = [lines[0]]
                 for number, (row, title) in enumerate(zip(rows, titles), 1):
                     source = row["url"] if len(row["url"].encode("utf-16-le")) <= 1000 else "Источник через /saved"

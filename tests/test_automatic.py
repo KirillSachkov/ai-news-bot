@@ -186,3 +186,29 @@ class Automatic(StoreCase):
             self.evening()
         self.assertEqual(wire.call_count, 2)
         self.assertEqual(len(self.store.sent_since(1)), 1)
+
+    def test_publication_age_limits_all_new_and_previously_queued_cards(self):
+        from test_editorial import iso
+        for kind in ("discovery", "interest_growth"):
+            nid = self.case("AI agents for " + kind, hours_ago=13)
+            extra = dict(max_age_hours=48, freshness_basis=kind, freshness_at=iso())
+            self.store.db.execute("UPDATE items SET extra=? WHERE nid=?", (json.dumps(extra), nid))
+        self.store.db.commit()
+        self.store.reserve_digest([self.store.item(nid)])
+        self.restart()
+        self.assertEqual(self.runner.send_digest(), 0)
+        self.add("New model rollout", hours_ago=12.1, verdict=judged(10))
+        self.add("GPT programming guide", hours_ago=13, verdict=judged(8))
+        self.assertEqual(self.runner.maybe_deliver(), 0)
+        self.evening()
+        self.assertEqual(self.runner.send_digest(), 0)
+        self.assertFalse(self.tg.messages)
+        self.case("Audio diarization for AI agents", hours_ago=11.9)
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+
+    def test_expired_selection_is_not_sent_by_legacy_transport(self):
+        from newsbot import pipeline
+        nid = self.add("New model rollout", hours_ago=13, verdict=judged(10))
+        batch = [(10, True, self.store.item(nid))]
+        self.assertEqual(pipeline.deliver(self.tg, self.store, 1, batch, self.cfg), 0)
+        self.assertFalse(self.tg.messages)

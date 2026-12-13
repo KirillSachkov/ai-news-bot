@@ -356,6 +356,23 @@ def explain(item, source_cfg, weights, cfg=None):
     return "\n".join(lines)
 
 
+def developer_guide(item):
+    title = item.get("title") or ""
+    return (not uncertain_event(item) and practical_idea(item)
+            and bool(re.search(r"\b(?:guide|cookbook tutorial|how to|tutorial|walkthrough|гайд|руководство)\b",
+                               title, re.I)))
+
+
+def specialized_launch(item):
+    """Media reports compete for ordinary assessment, never the official reserve."""
+    title = item.get("title") or ""
+    return (item.get("source_group") in ("media", "ai_lab", "product") and not uncertain_event(item)
+            and bool(re.search(r"\b(?:unveils?|launches|releases|introduces|introducing|ships)\s+"
+                               r"(?:[\w.-]+[-‑][\w.-]+)\b", title, re.I))
+            and bool(re.search(r"\bmodels?\b", title, re.I))
+            and bool(re.search(r"\b(?:images?|video|audio|animation|code|coding|multimodal)\b", title, re.I)))
+
+
 def practical_idea(item):
     """Default archive filter only. The full archive remains available."""
     title = item["title"]

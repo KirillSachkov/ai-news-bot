@@ -395,9 +395,9 @@ class EditorTest(unittest.TestCase):
                       "summary": "New GitHub repository, created 2026-09-08, 1844 stars.",
                       "published": iso(0)}, use_cache=False)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        self.assertIn("Сегодня: %s" % today, seen["messages"][1]["content"])
+        self.assertIn("Сейчас UTC: %sT" % today, seen["messages"][1]["content"])
         self.assertIn("Найдено в источнике:", seen["messages"][1]["content"])
-        self.assertIn("больше двух суток назад", seen["messages"][0]["content"])
+        self.assertIn("более 12 часов назад", seen["messages"][0]["content"])
 
     def test_same_story_maps_the_answer_to_a_recent_index(self):
         editor = DeepSeek(api_key="test", profile="x")

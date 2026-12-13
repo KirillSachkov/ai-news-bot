@@ -196,3 +196,69 @@ class SourceExpansion(StoreCase):
         from newsbot.runner import Runner
         runner = Runner(None, self.store, list(SOURCES.values()), CFG)
         self.assertTrue({"hn_new", "claude_dev"} <= {s["name"] for s in runner.fast_sources()})
+
+    def test_precise_rss_dates_restore_stale_and_refine_confirmed_listing_announcements(self):
+        from datetime import datetime, timezone
+        from test_editorial import FakeJudge
+        cfg = dict(CFG, max_age_hours=12, lookback_hours=24, official_fallback=True)
+        sources = [SOURCES["openai_listing"], SOURCES["openai_news"]]
+        for hour in (16, 4):
+            with self.subTest(hour=hour), patch.object(pipeline, "datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 12, 12, hour, 4, tzinfo=timezone.utc)
+                path = f"/index/model-{hour}/"
+                title = f"Introducing GPT-7.{hour}"
+                stamp = f"2026-12-12T{hour:02d}:00:00+00:00"
+                listing = f'<a href="{path}">{title}<time datetime="2026-12-12"></time></a>'
+                with patch.object(feeds, "fetch", return_value=http.FetchResult(200, listing.encode(), {})):
+                    pipeline.collect(self.store, sources[:1], cfg)
+                row, = self.store.pending()
+                nid = row["nid"]
+                pipeline.rerank_pending(self.store, sources, cfg)
+                self.assertEqual(self.status(nid), "stale" if hour == 16 else "pending")
+                self.collect("openai_news", f"""<rss><channel><item><title>{title}</title>
+                    <link>https://openai.com{path}</link><pubDate>{stamp}</pubDate></item></channel></rss>""")
+                corrected = self.store.item(nid)
+                self.assertEqual(corrected["published"], stamp)
+                self.assertNotIn("date_precision", corrected["extra"])
+                editor = FakeJudge(error="editor budget exhausted")
+                pipeline.rerank_pending(self.store, sources, cfg, editor, fast=True)
+                self.assertIn(title, editor.judged)
+                self.assertEqual([
+                    r["nid"] for _, _, r in pipeline.select_due(self.store, sources, cfg, llm=editor)], [nid])
+                self.send(nid)
+
+    def test_calendar_repoll_cannot_downgrade_precise_rss_or_reopen_a_reserved_release(self):
+        from datetime import datetime, timezone
+        clock = patch.object(pipeline, "datetime", wraps=datetime)
+        clock.start().now.return_value = datetime(2026, 12, 12, 4, tzinfo=timezone.utc)
+        self.addCleanup(clock.stop)
+        stamp = "2026-12-12T03:30:00+00:00"
+        path = "/index/release/"
+        def rss(at):
+            self.collect("openai_news", f"""<rss><channel><item><title>Introducing GPT-7</title>
+                <link>https://openai.com{path}</link><pubDate>{at}</pubDate></item></channel></rss>""")
+        rss(stamp)
+        row, = self.store.pending()
+        self.collect("openai_listing", f'<a href="{path}">Introducing GPT-7<time datetime="{stamp[:10]}"></time></a>')
+        rss("2026-12-12T03:40:00+00:00")
+        saved = self.store.item(row["nid"])
+        self.assertEqual(saved["published"], stamp)
+        self.assertNotIn("date_precision", saved["extra"])
+        self.store.reserve_digest([saved])
+        self.store.claim_digest_card()
+        rss("2026-12-12T03:50:00+00:00")
+        self.assertEqual(self.status(saved["nid"]), "digest_sending")
+        self.assertEqual(self.store.pending(), [])
+
+    def test_precise_rss_does_not_refresh_a_previous_calendar_day(self):
+        from datetime import datetime, timezone
+        with patch.object(pipeline, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 13, tzinfo=timezone.utc)
+            listing = '<a href="/index/yesterday/">Introducing GPT-7<time datetime="2026-12-12"></time></a>'
+            with patch.object(feeds, "fetch", return_value=http.FetchResult(200, listing.encode(), {})):
+                pipeline.collect(self.store, [SOURCES["openai_listing"]], dict(CFG, lookback_hours=24))
+            row, = self.store.pending()
+            self.collect("openai_news", """<rss><channel><item><title>Introducing GPT-7</title>
+                <link>https://openai.com/index/yesterday/</link><pubDate>2026-12-13T00:00:00Z</pubDate>
+                </item></channel></rss>""")
+            self.assertEqual(self.store.item(row["nid"])["published"], "2026-12-12T00:00:00+00:00")

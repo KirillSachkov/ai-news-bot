@@ -458,9 +458,12 @@ class Store:
                         extra[key] = old_extra[key]
         item["extra"] = extra
         if saved:
-            # Keep links mined from Telegram and all other stored adapter hints.
+            # Precision belongs to the stored publication timestamp, not a
+            # second feed that happens to use the same UID.
+            observed = extra.copy()
+            observed.pop("date_precision", None)
             self.db.execute("UPDATE items SET extra=? WHERE nid=?",
-                            (json.dumps(dict(old_extra, **extra), ensure_ascii=False), saved["nid"]))
+                            (json.dumps(dict(old_extra, **observed), ensure_ascii=False), saved["nid"]))
         self.db.commit()
         return item
 
@@ -990,7 +993,27 @@ class Store:
         with self._lock, self.db:
             eligible = "sent_at IS NULL AND feedback IS NULL "
             if confirmed:
-                eligible += "AND status IN ('pending','rejected') AND NOT EXISTS (SELECT 1 FROM confirmations c WHERE c.nid=items.nid)"
+                # A date-only listing may have expired at noon UTC before RSS
+                # supplied the time. Refine the same announcement in place:
+                # keep its story, verdict, repeat decisions and delivery state.
+                if (item.get("extra") or {}).get("date_precision") != "day":
+                    corrected = self.db.execute("""
+                        UPDATE items SET published=?,extra=json_remove(extra,'$.date_precision'),status='pending'
+                        WHERE curl=? AND sent_at IS NULL AND feedback IS NULL AND status IN ('pending','stale')
+                          AND json_extract(extra,'$.announcement') IS NOT NULL
+                          AND json_extract(extra,'$.date_precision')='day'
+                          AND published=? || 'T00:00:00+00:00'
+                    """, (item["published"], canonical, item["published"][:10]))
+                    if corrected.rowcount:
+                        self.db.execute("""
+                            UPDATE confirmations SET published=? WHERE nid IN
+                            (SELECT nid FROM items WHERE curl=? AND published=?) AND published=?
+                        """, (item["published"], canonical, item["published"], item["published"][:10]))
+                        return
+                eligible += """AND status IN ('pending','rejected')
+                               AND (json_extract(extra,'$.announcement') IS NULL OR
+                                    json_extract(extra,'$.date_precision') IS NOT 'day')
+                               AND NOT EXISTS (SELECT 1 FROM confirmations c WHERE c.nid=items.nid)"""
             else:
                 eligible += """AND source_group='community'
                                AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""

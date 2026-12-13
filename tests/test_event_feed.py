@@ -229,3 +229,76 @@ class EventFeed(StoreCase):
         for name in ("GPT-5.4 nano", "GPT-6.2 Sol", "Gemini 4 Neon", "Nano Banana 3", "Claude Mythos 5.2"):
             self.assertTrue(any(name in card.split("</b>")[0] for card in cards), name)
         self.assertFalse(any("tutorial" in card or "plans" in card or "course" in card for card in cards))
+
+    def test_fresh_launch_uses_reserved_assessment_and_repeat_ahead_of_other_alerts(self):
+        import io
+        import json
+        from datetime import datetime, timezone
+        from newsbot import llm
+        from newsbot.runner import Runner
+        from test_audit import Transport
+        cfg = dict(LIVE, editor_daily_calls=6, editor_pacing_burst=2, editor_schedule_reserve=2,
+                   llm_fast_max_per_cycle=1, llm_repeat_checks_per_cycle=1)
+        self.store.kv_set("bootstrap_done", "yes")
+        self.store.kv_set("chat_id", 1)
+        self.store.kv_set("next_ordinary_check", 9999999999)
+        self.send(self.add("Unrelated vendor acquired"))
+        self.collect(LAB, "Introducing GPT‑6.3 Astra", published=iso(4/60),
+                     summary="We’re introducing GPT‑6.3 Astra, our new flagship model for your hardest work.")
+        self.collect(LAB, "GPT-6.2 is now available to all users", URL + "access")
+        self.collect(MEDIA, "OpenAI launches GPT-6.3 Astra", "https://decoder.test/1")
+        with patch.dict("os.environ", {"LLM_PROVIDER":"aitunnel", "AITUNNEL_API_KEY":"test"}, clear=True):
+            editor = llm.configured_editor(self.store, "", cfg)
+        def response(data):
+            return io.BytesIO(json.dumps({"choices":[{"message":{"content":json.dumps(data)}}]}).encode())
+        verdict = judged(8, title_ru="Представлена модель GPT-6.3 Astra",
+                         summary_ru="OpenAI назвала новую модель своим флагманом.")
+        with patch.object(llm, "_now", return_value=datetime(2026, 12, 1, 23, tzinfo=timezone.utc)):
+            for _ in range(4):
+                editor.reserve_request([])
+            with patch("urllib.request.urlopen", side_effect=[response(verdict), response({"duplicate_of":None})]):
+                pipeline.rerank_pending(self.store, [LAB, MEDIA], cfg, editor, fast=True)
+            self.assertEqual(editor.usage_today()["attempts"], 6)
+        runner = Runner(Transport(), self.store, [LAB, MEDIA], cfg, editor)
+        self.assertEqual(runner.maybe_deliver(), 1)
+        _, text, options = runner.tg.messages[0]
+        self.assertIn("флагманом", text)
+        self.assertIn("https://developers.openai.com/api/docs/guides/latest-model", text)
+        self.assertIn(URL, text)
+        self.assertFalse(options["silent"])
+
+    def test_denied_judgement_and_repeat_are_not_provider_failures(self):
+        from newsbot import render, llm
+        self.send(self.add("Unrelated vendor acquired"))
+        self.add("AI model update", verdict=judged(8))
+        self.collect(LAB, "Introducing GPT‑6.3 Astra")
+        editor = FakeJudge(error="editor budget exhausted")
+        with patch.object(editor, "same_story", side_effect=llm.LLMError("editor budget exhausted")):
+            result = pipeline.rerank_pending(self.store, [LAB], LIVE, editor, fast=True)
+        self.assertEqual((result["llm_errors"], result["llm_calls"], result["repeat_checks"]), (0, 0, 0))
+        status = render.status_text(self.store, LIVE, 1, sources=[LAB])
+        self.assertNotIn("ошибка редактора", status)
+        self.assertIn("лимит запросов", status)
+        pipeline.rerank_pending(self.store, [LAB], LIVE, FakeJudge(error="HTTP 503"), fast=True)
+        self.assertIn("ошибка редактора", render.status_text(self.store, LIVE, 1, sources=[LAB]))
+
+    def test_practical_and_general_slots_surface_guides_and_specialized_launches(self):
+        guide = "OpenAI Cookbook: GPT-6.3 prompting guide for coding agents"
+        model = "Alibaba’s Qwen team unveils Qwen-SVG, an AI model that generates images, animation, text"
+        self.add(guide, source="openai_cookbook", group="tools")
+        self.add(model, source="the_decoder")
+        self.add("GitHub releases new open source AI agent benchmark for OpenAI Claude Gemini GPT models",
+                 source="tools", group="tools")
+        self.add("Rumor: OpenAI unveils GPT-Video, a new model for video and image generation")
+        sources = [{"name":name, "editorial_lane":"practical"} for name in ("openai_cookbook", "tools")]
+        cfg = dict(LIVE, llm_fast_max_per_cycle=2, practical_llm_slots=1)
+        judge = FakeJudge()
+        pipeline.rerank_pending(self.store, sources, cfg, judge, fast=True)
+        self.assertCountEqual(judge.judged.elements(), [guide, model])
+
+    def test_prior_pacing_denial_does_not_skip_a_new_launch_assessment(self):
+        self.add("OpenAI releases new coding agent")
+        editor = FakeJudge(error="editor budget exhausted")
+        pipeline.rerank_pending(self.store, [LAB], LIVE, editor, fast=True)
+        self.collect(LAB, "Introducing GPT‑6.3 Astra")
+        self.assertFalse(pipeline.select_due(self.store, [LAB], LIVE, llm=editor, ordinary=False))

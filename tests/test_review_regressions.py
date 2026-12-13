@@ -143,7 +143,7 @@ class ReviewRegressions(StoreCase):
         self.store.db.commit()
         item['extra'] = {'points': 30}
         self.store.observed_item(item, source)
-        self.assertFalse(pipeline.too_old_to_send(self.store.item(nid), CFG))
+        self.assertTrue(pipeline.too_old_to_send(self.store.item(nid), CFG))
         self.store.expire_pending(6)
         self.assertEqual(self.status(nid), 'pending')
         extra = self.store.item(nid)['extra']

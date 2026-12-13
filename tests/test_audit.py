@@ -176,7 +176,7 @@ class AuditPipelineTest(StoreCase):
         self.store.db.execute('UPDATE items SET extra=?,discovered=? WHERE nid=?',(json.dumps({'max_age_hours':48}),iso(20),nid));self.store.db.commit()
         self.store.expire_pending(6)
         self.assertEqual(self.status(nid),'pending')
-        self.assertIn(nid,self.chosen_nids())
+        self.assertNotIn(nid,self.chosen_nids(dry=True))
         self.store.db.execute('UPDATE items SET discovered=? WHERE nid=?',(iso(49),nid));self.store.db.commit()
         self.store.expire_pending(6)
         self.assertEqual(self.status(nid),'expired')

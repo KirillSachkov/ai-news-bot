@@ -8,7 +8,7 @@ import re
 from urllib.parse import urlsplit
 
 from .score import uncertain_event
-from . import metrics
+from . import events, metrics
 
 VERDICT_LABEL = {"good": "✅ Полезно", "bad": "❌ Не то", "known":"Уже знал", "offtopic":"Не моя тема", "vague":"Мало фактов", "ad":"Реклама", "repeat":"Повтор"}
 
@@ -158,6 +158,11 @@ def item_card(item, verdict=None, breaking=False):
     if not copy or not link:
         return ""
     title, paragraphs = copy
+    if (item.get("source") in ("openai_news", "openai_listing")
+            and (item.get("extra") or {}).get("announcement")
+            and urlsplit(item["url"]).hostname in ("openai.com", "www.openai.com")
+            and events.identity(item).startswith(("release:gpt", "bundle:gpt"))):
+        link += '\n<a href="https://developers.openai.com/api/docs/guides/latest-model">Гайд по актуальной модели GPT</a>'
     return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), "Источник · " + link])
 
 
@@ -270,6 +275,8 @@ def status_text(store, cfg, chat_id=None, fast=None, sources=None):
                      (cfg.get("digest_hour_msk",19),cfg.get("digest_items",5)))
     if store.kv_get("digest_inflight"):
         lines.append("Подтверждение доставки не получено. Сверь чат: /delivery received или /delivery retry.")
+    if store.kv_get("editor_limited_at"):
+        lines.append("Сработал лимит запросов или бюджета редактора · " + esc(store.kv_get("editor_limited_at")))
     if store.kv_get("editor_unavailable_at"):
         lines.append("Последняя ошибка редактора: %s" % esc(store.kv_get("editor_unavailable_at")))
     if store.kv_get("paused") == "1":

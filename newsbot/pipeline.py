@@ -316,6 +316,11 @@ def confirmed(row, source, cfg):
             and bool(headlines.official_copy(row, source)))
 
 
+def fresh_launch(row):
+    """For confirmed publisher copy only. Protect the first hour of model launches."""
+    return item_age_hours(row) <= 1 and headlines.identity(row).startswith(("release:", "bundle:"))
+
+
 def schedule_priority(row, cfg, user_rules):
     from .preferences import priority
     if not scoring.model_schedule_report(row) or priority(user_rules, row) in ("less", "digest"):
@@ -387,6 +392,8 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
             row["_schedule_priority"] = verdict.get("verdict") == "send" and schedule_priority(row, cfg, user_rules)
             row["_confirmed"] = (confirmed(row, index.get(row["source"], {}), cfg)
                                  and priority(user_rules, row) not in ("less", "digest"))
+            if row["_confirmed"] and fresh_launch(row) and verdict.get("verdict") == "send":
+                row["_schedule_priority"] = True
             if not priority_only or row["_schedule_priority"] or row["_confirmed"]:
                 candidates.append((value, row, verdict))
     # Try unseen candidates first, then the oldest failed attempt. Network
@@ -410,7 +417,10 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
                 with http.request_budget(remaining):
                     duplicate_index = llm.same_story(row, verdict, recent)
             except Exception as exc:
-                if not is_item_fault(exc):
+                denied = str(exc) == "editor budget exhausted"
+                if denied:
+                    store.kv_set("editor_limited_at", utc_now())
+                elif not is_item_fault(exc):
                     store.kv_set("editor_unavailable_at", utc_now())
                 # A failed response is not a verified clear answer. Retry on
                 # the next cycle; never store a false negative for this feed.
@@ -424,6 +434,8 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
                         "THEN repeat_failures.last_error ELSE excluded.last_error END,ts=excluded.ts",
                         (row["nid"], last_id, increment, str(exc)[:300], utc_now()))
                 store.db.commit()
+                if denied:
+                    return calls - 1
                 continue
             if duplicate_index is not None and 0 <= duplicate_index < len(recent):
                 other = recent[duplicate_index]
@@ -474,10 +486,14 @@ def too_old_to_send(item, cfg):
     behind the hourly budget long enough to go stale after it was collected, and
     nothing downstream used to notice.
     """
+    # Discovery and measured interest affect browsing, never the publication deadline.
+    limit = min(12, float(cfg.get("max_age_hours", 6)), freshness_limit(item, cfg))
+    earliest = -float(cfg.get("future_tolerance_minutes", 15)) / 60
+    published = item_age_hours(item)
+    if published is None or not earliest <= published <= limit:
+        return True
     age = freshness_age(item)
-    if age is None:
-        return False
-    return age > freshness_limit(item, cfg) or age < -float(cfg.get("future_tolerance_minutes", 15))/60
+    return age is None or not earliest <= age <= limit
 
 
 def fetch_source(source, etag=None, last_modified=None):
@@ -667,11 +683,11 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     user_rules = rules(store)
     scored = []
     for row in pending:
-        if (row.get("extra") or {}).get("price_change"):
-            store.set_score(row["nid"], 9)
-            continue
         if too_old_to_send(row, cfg):
             store.mark(row["nid"], "stale")
+            continue
+        if (row.get("extra") or {}).get("price_change"):
+            store.set_score(row["nid"], 9)
             continue
         if restricted(row, cfg) or row["source"] in references:
             # Collected before the source became a reference channel.
@@ -739,6 +755,11 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     events = [r for r in eligible if r["score"] >= floor and scoring.event_topic(r)
               and priority(user_rules, r) != "less"]
     general = [r for r in eligible if r["score"] >= llm_floor]
+    # Preserve lane rotation and score floors. These are assessment preferences only.
+    practical.sort(key=lambda r: priority(user_rules, r) not in ("less", "digest")
+                   and scoring.developer_guide(r), reverse=True)
+    general.sort(key=lambda r: priority(user_rules, r) not in ("less", "digest")
+                 and scoring.specialized_launch(r), reverse=True)
     # Different URLs may cover one story; spend protected slots on distinct events.
     event_slots = []
     stories = set()
@@ -760,7 +781,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
         if (confirmed(row, index.get(row["source"], {}), cfg)
                 and priority(user_rules, row) not in ("less", "digest")
                 and not story_view(store, row.get("story_id"), references)["sent_nid"]):
+            row["_schedule_priority"] = fresh_launch(row)
             ordered.append(row)
+    ordered.sort(key=lambda row: row["_schedule_priority"], reverse=True)
     priority_waiting = bool(ordered)
     ids = {row["nid"] for row in ordered}
     while any(lanes):
@@ -801,13 +824,20 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                     with http.request_budget(remaining):
                         verdict = llm.judge(row, group=row.get("source_group"))
                 except Exception as exc:
+                    if str(exc) == "editor budget exhausted":
+                        # Only announcements already offered in this batch may use
+                        # a template. A later launch can still use the reserve.
+                        store.kv_set("limited_announcements", json.dumps([
+                            candidate["nid"] for candidate in ordered
+                            if (candidate.get("extra") or {}).get("announcement")]))
+                        store.kv_set("editor_limited_at", utc_now())
+                        llm_used -= 1
+                        break
                     llm_errors += 1
                     if not is_item_fault(exc):
                         store.kv_set("editor_unavailable_at", utc_now())
                     if verbose:
                         print("  [!] llm failed for nid=%s: %s" % (row["nid"], exc))
-                    if str(exc) == "editor budget exhausted":
-                        break
                     if is_item_fault(exc):
                         note_judge_failure(store, row["nid"], exc)
                         continue
@@ -821,6 +851,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 if verdict is not None:
                     if store.kv_get("editor_unavailable_at"):
                         store.kv_set("editor_unavailable_at", "")
+                    if store.kv_get("editor_limited_at"):
+                        store.kv_set("editor_limited_at", "")
+                        store.kv_set("limited_announcements", "[]")
                     set_verdict(store, row["nid"], verdict)
                     remember_ready(row, verdict)
                     turn = (turn + 1) % len(lanes)
@@ -966,6 +999,9 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
     require_verdict = editor_on and cfg.get("require_verdict", True)
     last_error = item_age_hours({"published": store.kv_get("editor_unavailable_at")})
     degraded = last_error is not None and last_error < 1
+    last_limit = item_age_hours({"published": store.kv_get("editor_limited_at")})
+    limited = last_limit is not None and last_limit < 1
+    limited_announcements = set(json.loads(store.kv_get("limited_announcements", "[]"))) if limited else set()
     min_score = float(cfg.get("min_score", 7.0))
     reject_below = float(cfg.get("reject_below", 5.0))
     max_per_hour = int(cfg.get("max_per_hour", 1))
@@ -1044,7 +1080,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         source_cfg = index.get(row["source"], {})
         trusted = bool(source_cfg.get("official")) and not restricted(row, cfg)
         template = trusted and (row.get("extra") or {}).get("price_change")
-        publisher_digest = (digest and degraded and cfg.get("official_fallback") and not verdict
+        publisher_digest = (digest and (degraded or limited) and cfg.get("official_fallback") and not verdict
                             and source_cfg.get("type") == "rss" and source_cfg.get("editorial_fallback")
                             and scoring.event_topic(row) and render.publisher_excerpt(row)
                             and row.get("score", 0) >= float(cfg.get("practical_min_heuristic", 2.5))
@@ -1055,7 +1091,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
                 not announcement or not cfg.get("official_fallback")):
             continue
         fallback = publisher_digest or trusted and (template or (
-            cfg.get("official_fallback") and degraded and not verdict
+            cfg.get("official_fallback") and (degraded or (announcement and row["nid"] in limited_announcements)) and not verdict
             and (announcement or row.get("score", 0) >= min_score)))
         if announcement and recent:
             # Even without an editor, unresolved requests must wait. A denied
@@ -1118,10 +1154,11 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
             reasons["waiting_copy"] = reasons.get("waiting_copy", 0) + 1
             continue
         row["_confirmed"] = announcement
+        row["_launch"] = announcement and fresh_launch(row)
         candidates.append((value, breaking, row, verdict))
     if not dry:
         store.record_ready(row for _, _, row, _ in candidates)
-    candidates.sort(key=lambda entry: (entry[2]["_confirmed"], entry[0], entry[2].get("discovered") or ""),
+    candidates.sort(key=lambda entry: (entry[2]["_launch"], entry[2]["_confirmed"], entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
     if (automatic and live and not digest and cfg.get("ideas_per_day")
             and store.delivery_slot_available("idea", cfg)):
@@ -1220,7 +1257,7 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
         verdict = get_verdict(store, row["nid"])
         row = resolve_article_link(store, row, verbose)
         text = render.item_card(row, verdict=verdict, breaking=breaking)
-        if not text:
+        if not text or too_old_to_send(row, cfg):
             continue
         keyboard = render.feedback_keyboard(row["nid"])
         try:

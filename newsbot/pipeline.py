@@ -523,6 +523,26 @@ def fetch_source(source, etag=None, last_modified=None):
     return items, error, validators
 
 
+def enrich_model_tips(store, items, source):
+    """Read matching publisher cards once per new tip, within the source budget."""
+    if source.get("type") != "hn_new" or source.get("group") != "community":
+        return
+    with http.request_budget(5):
+        for item in items:
+            if (item.get("summary") or not fresh_launch(item)
+                    or not headlines.launch_report(dict(item, source_group="community"))
+                    or store.exists(item["uid"]) or store.exists_url(item["url"])):
+                continue
+            try:
+                response = http.fetch(item["url"].rstrip("/") + "/raw/main/README.md", timeout=5, retries=0)
+            except (OSError, ValueError):
+                continue
+            if response.ok:
+                text = response.body[:16384].decode("utf-8", errors="replace")
+                text = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", text, flags=re.S)
+                item["summary"] = "Hugging Face README: " + feeds.strip_html(text)[:1100]
+
+
 def collect(store, sources, cfg, verbose=False):
     """Fetch every enabled source and store new items. Returns stats."""
     stats = {"sources": 0, "ok": 0, "failed": 0, "fetched": 0, "new": 0,
@@ -543,6 +563,8 @@ def collect(store, sources, cfg, verbose=False):
             with http.request_budget(float(cfg.get("source_time_budget_seconds", 45))):
                 items, error, validators = fetch_source(
                     source, etag=state.get("etag"), last_modified=state.get("last_modified"))
+                if not error:
+                    enrich_model_tips(store, items, source)
         except Exception as exc:
             items, error, validators = [], "%s: %s" % (type(exc).__name__, exc), {}
         if source.get("type") == "pricing" and not error:

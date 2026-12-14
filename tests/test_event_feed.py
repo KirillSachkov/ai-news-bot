@@ -316,8 +316,9 @@ class EventFeed(StoreCase):
         self.assertEqual(len(set(ids.values())), 5)
 
     def test_publisher_link_gets_first_assessment_and_immediate_approved_alert(self):
-        title = "DeepSeek-v4.1-Flash-1214 is out"
-        url = "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214"
+        stamp = iso()[5:10].replace("-", "")
+        title = f"DeepSeek-v4.1-Flash-{stamp} is out"
+        url = f"https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-{stamp}"
         self.send(self.add("Unrelated older news", verdict=judged(8)))
         self.collect(HN, title, url)
         self.collect(MEDIA, "OpenAI launches new open source Claude Gemini GPT coding agent")
@@ -326,7 +327,7 @@ class EventFeed(StoreCase):
         class ReleaseEditor(FakeJudge):
             def judge(self, item, group=None):
                 super().judge(item, group)
-                return judged(8, title_ru="Вышла новая модель DeepSeek V4.1 Flash-1214",
+                return judged(8, title_ru=f"Вышла новая модель DeepSeek V4.1 Flash-{stamp}",
                               summary_ru="Разработчики опубликовали новую версию модели.")
         editor = ReleaseEditor()
         pipeline.rerank_pending(self.store, [HN, MEDIA], cfg, editor, fast=True)
@@ -353,3 +354,16 @@ class EventFeed(StoreCase):
         pipeline.rerank_pending(self.store, [MEDIA, HN], cfg, editor, fast=True)
         self.assertEqual(list(editor.judged), [title])
         self.assertFalse(pipeline.select_due(self.store, [MEDIA, HN], cfg, llm=editor, ordinary=False))
+
+    def test_old_build_derivatives_and_parodies_cannot_displace_launch(self):
+        from newsbot.events import identity, launch_report
+        titles = ["DeepSeek-V4.1-Flash-1017 is out",
+                  "Acme releases DeepSeek-V4.1-Flash-1214: a third-party quantization",
+                  "April Fools: OpenAI launches GPT-7",
+                  "OpenAI launches GPT-7: sources say release is speculative"]
+        for title in titles:
+            with self.subTest(title=title):
+                item = dict(source_group="media", title=title, published="2026-12-14T12:06:02+00:00")
+                self.assertFalse(launch_report(item))
+                if "1017" not in title:
+                    self.assertFalse(identity(item).startswith("release:"))

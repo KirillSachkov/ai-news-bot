@@ -119,22 +119,17 @@ class DeepSeekUpdates(HTMLParser):
         if tag in ("h2", "h3"):
             self.heading = tag
             self.text = ""
-            self.anchor = False
             if tag == "h2":
                 self.day = None
-        elif tag == "a":
-            self.anchor = True
 
     def handle_data(self, data):
-        if self.heading and not self.anchor:
+        if self.heading:
             self.text += data
 
     def handle_endtag(self, tag):
-        if tag == "a":
-            self.anchor = False
         if tag != self.heading:
             return
-        data = self.text.strip()
+        data = self.text.rstrip(" #\u200b").strip()
         if self.heading == "h2":
             date = re.fullmatch(r"Date: (\d{4}-\d{2}-\d{2})", data)
             self.day = date[1] if date else None

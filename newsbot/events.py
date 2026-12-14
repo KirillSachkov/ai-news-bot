@@ -1,20 +1,21 @@
 """Conservative headline identities for releases and their follow-ups."""
 import re
+from datetime import date, timedelta
 
-from .score import uncertain_event
+from .score import uncertain_event, parody
 
 _DASH = str.maketrans("‐‑‒–—−", "------")
 _MODEL = re.compile(
-    r"\b(?:gpt|gemini|claude|llama|grok|qwen|deepseek|glm|mistral|nano banana)"
+    r"\b(?:gpt|gemini|claude|llama|grok|qwen|deepseek(?:[ -]r)?|kimi[ -]k|minimax[ -]m|glm|mistral|nano banana)"
     r"(?:[ -](?:opus|sonnet|haiku|fable|mythos|small|large))?[ -]?v?\d+(?:\.\d+)*(?:[a-z])?"
     r"(?:[ -](?:astra|sol|neon|pro|flash|lite|mini|nano|max|ultra|codex|thinking|instant|preview|"
-    r"opus|sonnet|haiku|turbo|plus|\d+b)){0,4}\b|\bclaude[ -](?:fable|mythos)(?: preview)?\b", re.I)
+    r"opus|sonnet|haiku|turbo|plus|code|\d+b|a\d+b)){0,4}(?:-\d{4}(?:\d{4})?)?\b|\bclaude[ -](?:fable|mythos)(?: preview)?\b", re.I)
 _ANNOUNCE = re.compile(
     r"\b(?:introducing|introduces?|unveils?|announces?|launches|launched|releases|released|"
     r"ships|debuts?|meet|вышла?|выпустил[аи]?|представил[аи]?|выкатил[аи]?)\s+"
-    r"(?:(?:our|the|new|model|модель|новую)\s+)*$", re.I)
+    r"(?:(?:our|the|new|model|модель|новую|сверхбыстрая|нейросеть)\s+)*$", re.I)
 _CAUTION = re.compile(r"\?|\b(?:may|might|could|would|if|will|not|never|denies|expected|leaks?|"
-                      r"soon|next year|delayed|planned|plans to|parody|satire|возможно|может|не|якобы)\b", re.I)
+                      r"soon|next year|delayed|planned|plans to|speculative|parody|satire|возможно|может|не|якобы)\b", re.I)
 _FOLLOWUP = re.compile(r"\b(?:how to|guide|tutorial|review|explained|training course|benchmark|comparison|"
                         r"outage|incident|disruption|degraded|resolved|errors|postmortem|"
                         r"как|обзор|инструкци\w*|сбой|восстанов\w*)\b", re.I)
@@ -75,9 +76,13 @@ def identity(item):
     access = _ACCESS.search(title)
     if not (model or access or re.search(r"\b(outage|incident|disruption|degraded|resolved|сбой)\b", title, re.I)):
         return ""
-    if _FOLLOWUP.search(title):
+    # A comparison inside the announcement can describe the new model.
+    context = title
+    if model and _ANNOUNCE.search(title[:model.start()]):
+        context = re.sub(r"\b(?:benchmark(?= gains\b)|как(?= (?:Claude|GPT|Gemini)\b))", "", title, flags=re.I)
+    if _FOLLOWUP.search(context):
         return "followup:" + title.casefold()
-    if uncertain_event(item) or _CAUTION.search(title):
+    if uncertain_event(item) or parody(title) or _CAUTION.search(title):
         return "tentative:" + title.casefold()
     if access:
         availability = _MODEL.sub(lambda match: _model_key(match.group()), title.casefold())
@@ -85,6 +90,11 @@ def identity(item):
     if not model:
         return ""
     before, after = title[:model.start()], title[model.end():]
+    if not re.search(r"\b(?:for|для)\s+$", before, re.I) and re.search(
+            r"\b(?:third[ -]party|quantization|gguf|fine[ -]?tune[ds]?|квантизаци\w*)\b", title, re.I):
+        return "followup:" + title.casefold()
+    if not before and re.fullmatch(r" (?:is out[.!]?|Update|Release)", after, re.I):
+        return "release:" + _model_key(model.group())
     names = _bundle_names(model, after)
     if names and _ANNOUNCE.search(before):
         return "bundle:" + "+".join(sorted(_model_key(name) for name in names))
@@ -94,7 +104,7 @@ def identity(item):
             r" and a (?:fresh )?new image experience[.!]?", after, re.I):
         after = ""
     if ((_ANNOUNCE.search(before) or not before.strip())
-            and re.match(r"^(?:$|[:,!]|\s+(?:with|to|is here|launches|released|for|from|с|от)\b|\s+- )",
+            and re.match(r"^(?:$|[:,!]|\.(?: |$)|\s+(?:with|to|is here|launches|released|for|from|с|от)\b|\s+- )",
                          after, re.I)):
         return "release:" + _model_key(model.group())
     if re.search(r"\b(?:for|для)\s+$", before, re.I):
@@ -126,6 +136,9 @@ def official_copy(item, source):
             headline = "Изменились условия доступа"
     elif kind in ("release", "bundle"):
         model = _MODEL.search(title)
+        if source.get("name") == "deepseek_updates" and model:
+            return ["DeepSeek опубликовала обновление для " + model.group(),
+                    "В журнале изменений DeepSeek появилась запись «%s»." % title]
         if not (_ANNOUNCE.search(title[:model.start()]) or
                 re.match(r" (?:is here|released|launches)\b", title[model.end():], re.I)):
             return None
@@ -134,3 +147,32 @@ def official_copy(item, source):
     else:
         return None
     return [headline, "На сайте %s опубликован анонс «%s»." % (link.hostname, title)]
+
+
+def launch_report(item):
+    """Prioritize assessment only. A link supplied by a reader cannot confirm a launch."""
+    title = normalized_title(item.get("title"))
+    model = _MODEL.search(title)
+    if not model or not identity(item).startswith("release:"):
+        return False
+    # DeepSeek suffixes encode the build day. Allow timezone differences.
+    build = re.fullmatch(r"DeepSeek.+-(\d{4})", model.group(), re.I)
+    if build:
+        try:
+            day = date.fromisoformat((item.get("published") or "")[:10])
+        except ValueError:
+            return False
+        if not any((day + timedelta(days=d)).strftime("%m%d") == build[1] for d in (-1, 0, 1)):
+            return False
+    if item.get("source_group") in ("media", "ru", "ai_lab"):
+        return bool(_ANNOUNCE.search(title[:model.start()]) or
+                    re.fullmatch(r" (?:is out|is here|released)[.!]?", title[model.end():], re.I))
+    if item.get("source_group") != "community":
+        return False
+    owners = {"deepseek": "deepseek-ai", "qwen": "qwen", "glm": "zai-org",
+              "kimi": "moonshotai", "mistral": "mistralai", "llama": "meta-llama",
+              "minimax": "minimaxai"}
+    name = model.group().lower()
+    owner = next((org for prefix, org in owners.items() if name.startswith(prefix)), None)
+    return bool(owner and (item.get("url") or "").lower().rstrip("/") ==
+                "https://huggingface.co/%s/%s" % (owner, name.replace(" ", "-")))

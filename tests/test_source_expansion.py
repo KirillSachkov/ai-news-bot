@@ -288,3 +288,49 @@ class SourceExpansion(StoreCase):
                 self.assertEqual(corrected["summary"], "Original" if case == "existing" else "")
                 self.assertEqual(corrected["published"], row["published"] if case == "different-title"
                                  else "2026-12-12T03:59:00+00:00")
+
+    def test_deepseek_changelog_uses_dated_headings_only(self):
+        body = """<h2 id="date-2026-12-14">Date: 2026-12-14<a href="#date">#</a></h2>
+          <h3 id="new">DeepSeek-V4.1-Flash-1214 Update<a href="#new">#</a></h3>
+          <p>DeepSeek-V9 Release</p><h3>Opening up the search API</h3>
+          <h2>Date: 2026-10-17</h2><h3>DeepSeek-R1-1017 Update</h3>"""
+        source = SOURCES["deepseek_updates"]
+        self.assertEqual(source["tier"], "fast")
+        with patch.object(feeds, "fetch", return_value=http.FetchResult(200, body.encode(), {})):
+            items, error, _ = pipeline.fetch_source(source)
+        self.assertIsNone(error)
+        first, second = items
+        self.assertEqual((first["published"], first["extra"]["date_precision"]),
+                         ("2026-12-14T00:00:00+00:00", "day"))
+        self.assertEqual(first["title"], "DeepSeek-V4.1-Flash-1214 Update")
+        self.assertNotEqual(first["url"], second["url"])
+        self.assertTrue(pipeline.confirmed(dict(second, published=iso()), source, CFG))
+        self.assertTrue(pipeline.confirmed(dict(first, published=iso()), source, CFG))
+        self.assertEqual(self.collect("deepseek_updates", "<html>error</html>")["failed"], 1)
+
+    def test_partial_or_undated_changelog_cannot_confirm_a_model(self):
+        for heading in ('<h3>DeepSeek-V9 <a href="/news">preview</a></h3>',
+                        "<h3>DeepSeek-V9 <em>preview</em></h3>", "<h3>DeepSeek-V9",
+                        "<h2>Roadmap</h2><h3>DeepSeek-V9</h3>"):
+            with self.subTest(heading=heading):
+                body = ("<h2>Date: 2026-12-14</h2>" + heading).encode()
+                with patch.object(feeds, "fetch", return_value=http.FetchResult(200, body, {})):
+                    items, error, _ = pipeline.fetch_source(SOURCES["deepseek_updates"])
+                self.assertEqual(items, [])
+                self.assertTrue(error)
+
+    def test_new_hn_release_gets_publisher_context_once_without_changing_time(self):
+        stamp = iso()
+        url = "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+        hits = [{"title": "Qwen4-35B-A3B", "created_at": stamp,
+                 "objectID": "1", "url": url}]
+        card = b"---\nlicense: mit\n---\n# Qwen4-35B-A3B\nOpen weights with one million tokens."
+        with patch.object(feeds, "fetch_json", return_value=({"hits": hits}, None)), \
+                patch.object(http, "fetch", return_value=http.FetchResult(200, card, {})) as wire:
+            for _ in range(2):
+                pipeline.collect(self.store, [SOURCES["hn_new"]], CFG)
+        row, = self.store.pending()
+        self.assertIn("one million tokens", row["summary"])
+        self.assertEqual(row["published"], stamp)
+        self.assertEqual([call.args[0] for call in wire.call_args_list], [url + "/raw/main/README.md"])
+        self.assertFalse(pipeline.confirmed(row, SOURCES["hn_new"], CFG))

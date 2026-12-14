@@ -302,3 +302,68 @@ class EventFeed(StoreCase):
         pipeline.rerank_pending(self.store, [LAB], LIVE, editor, fast=True)
         self.collect(LAB, "Introducing GPT‑6.3 Astra")
         self.assertFalse(pipeline.select_due(self.store, [LAB], LIVE, llm=editor, ordinary=False))
+
+    def test_dated_flash_reports_share_one_story_but_keep_other_builds_separate(self):
+        titles = ["DeepSeek-v4.1-Flash-1214 is out", "DeepSeek-v4.1-Flash-1214",
+                  "Вышла сверхбыстрая нейросеть DeepSeek V4.1 Flash-1214. Она бесплатная и пишет код как Claude Opus 5.5",
+                  "DeepSeek releases DeepSeek-V4.1-Flash-1214, an MIT-licensed model that shows benchmark gains",
+                  "DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash",
+                  "Rumor: DeepSeek-V4.1-Flash-1214 is out", "DeepSeek-V4.1-Flash-1214 review"]
+        for i, title in enumerate(titles):
+            self.collect(MEDIA, title, "https://example.org/%d" % i)
+        ids = {row["title"]: row["story_id"] for row in self.store.pending()}
+        self.assertEqual(len({ids[t] for t in titles[:4]}), 1)
+        self.assertEqual(len(set(ids.values())), 5)
+
+    def test_publisher_link_gets_first_assessment_and_immediate_approved_alert(self):
+        stamp = iso()[5:10].replace("-", "")
+        title = f"DeepSeek-v4.1-Flash-{stamp} is out"
+        url = f"https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-{stamp}"
+        self.send(self.add("Unrelated older news", verdict=judged(8)))
+        self.collect(HN, title, url)
+        self.collect(MEDIA, "OpenAI launches new open source Claude Gemini GPT coding agent")
+        self.collect(HN, "DeepSeek-V5 is out", "https://huggingface.co/fake/DeepSeek-V5")
+        cfg = dict(LIVE, llm_fast_max_per_cycle=1, editor_pacing_burst=5)
+        class ReleaseEditor(FakeJudge):
+            def judge(self, item, group=None):
+                super().judge(item, group)
+                return judged(8, title_ru=f"Вышла новая модель DeepSeek V4.1 Flash-{stamp}",
+                              summary_ru="Разработчики опубликовали новую версию модели.")
+        editor = ReleaseEditor()
+        pipeline.rerank_pending(self.store, [HN, MEDIA], cfg, editor, fast=True)
+        self.assertEqual(list(editor.judged), [title])
+        picks = pipeline.select_due(self.store, [HN, MEDIA], cfg, llm=editor, ordinary=False)
+        self.assertEqual([(breaking, row["url"]) for _, breaking, row in picks], [(True, url)])
+
+    def test_market_roundups_wait_behind_product_news(self):
+        story = "OpenAI releases new developer tools"
+        self.collect(MEDIA, story)
+        self.collect(dict(MEDIA, name="gnews_ai_en", group="aggregator"),
+                     "OpenAI Anthropic Google Meta Nvidia Microsoft stocks to watch", "https://example.com/stock")
+        editor = FakeJudge()
+        pipeline.rerank_pending(self.store, [MEDIA], dict(LIVE, llm_fast_max_per_cycle=1), editor, fast=True)
+        self.assertEqual(list(editor.judged), [story])
+
+    def test_qwen_release_beats_backlog_but_tips_do_not_bypass_editor(self):
+        title = "Alibaba Releases Qwen4-35B-A3B: Open-Weight MoE Model With 1M Context"
+        self.collect(MEDIA, title, "https://example.com/qwen")
+        self.collect(HN, "DeepSeek-V5 is out", "https://huggingface.co/other/DeepSeek-V5")
+        self.collect(MEDIA, "Rumor: OpenAI launches GPT-7")
+        cfg = dict(LIVE, llm_fast_max_per_cycle=1)
+        editor = FakeJudge(error="editor budget exhausted")
+        pipeline.rerank_pending(self.store, [MEDIA, HN], cfg, editor, fast=True)
+        self.assertEqual(list(editor.judged), [title])
+        self.assertFalse(pipeline.select_due(self.store, [MEDIA, HN], cfg, llm=editor, ordinary=False))
+
+    def test_old_build_derivatives_and_parodies_cannot_displace_launch(self):
+        from newsbot.events import identity, launch_report
+        titles = ["DeepSeek-V4.1-Flash-1017 is out",
+                  "Acme releases DeepSeek-V4.1-Flash-1214: a third-party quantization",
+                  "April Fools: OpenAI launches GPT-7",
+                  "OpenAI launches GPT-7: sources say release is speculative"]
+        for title in titles:
+            with self.subTest(title=title):
+                item = dict(source_group="media", title=title, published="2026-12-14T12:06:02+00:00")
+                self.assertFalse(launch_report(item))
+                if "1017" not in title:
+                    self.assertFalse(identity(item).startswith("release:"))

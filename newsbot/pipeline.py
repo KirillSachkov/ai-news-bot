@@ -317,13 +317,16 @@ def confirmed(row, source, cfg):
 
 
 def fresh_launch(row):
-    """For confirmed publisher copy only. Protect the first hour of model launches."""
-    return item_age_hours(row) <= 1 and headlines.identity(row).startswith(("release:", "bundle:"))
+    """Protect the first hour of model launches."""
+    age = item_age_hours(row)
+    return age is not None and age <= 1 and headlines.identity(row).startswith(("release:", "bundle:"))
 
 
-def schedule_priority(row, cfg, user_rules):
+def priority_report(row, cfg, user_rules):
     from .preferences import priority
-    if not scoring.model_schedule_report(row) or priority(user_rules, row) in ("less", "digest"):
+    if priority(user_rules, row) in ("less", "digest"):
+        return False
+    if not scoring.model_schedule_report(row) and not (headlines.launch_report(row) and fresh_launch(row)):
         return False
     age = item_age_hours(row)
     return (age is not None and -float(cfg.get("future_tolerance_minutes", 15))/60 <= age
@@ -347,7 +350,7 @@ def delivery_candidates(store, cfg):
         ranked_ids = {row["nid"] for row in ranked}
         ranked.extend(row for row in fresh_candidates(store, limit)
                       if row["nid"] not in ranked_ids and
-                      (scoring.model_schedule_report(row) or (row.get("extra") or {}).get("announcement")))
+                      (scoring.model_schedule_report(row) or headlines.launch_report(row) or (row.get("extra") or {}).get("announcement")))
     return ranked
 
 
@@ -389,7 +392,7 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
             continue
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
         if value >= min_score and not matches_recent(row, verdict, recent):
-            row["_schedule_priority"] = verdict.get("verdict") == "send" and schedule_priority(row, cfg, user_rules)
+            row["_schedule_priority"] = verdict.get("verdict") == "send" and priority_report(row, cfg, user_rules)
             row["_confirmed"] = (confirmed(row, index.get(row["source"], {}), cfg)
                                  and priority(user_rules, row) not in ("less", "digest"))
             if row["_confirmed"] and fresh_launch(row) and verdict.get("verdict") == "send":
@@ -520,6 +523,26 @@ def fetch_source(source, etag=None, last_modified=None):
     return items, error, validators
 
 
+def enrich_model_tips(store, items, source):
+    """Read matching publisher cards once per new tip, within the source budget."""
+    if source.get("type") != "hn_new" or source.get("group") != "community":
+        return
+    with http.request_budget(5):
+        for item in items:
+            if (item.get("summary") or not fresh_launch(item)
+                    or not headlines.launch_report(dict(item, source_group="community"))
+                    or store.exists(item["uid"]) or store.exists_url(item["url"])):
+                continue
+            try:
+                response = http.fetch(item["url"].rstrip("/") + "/raw/main/README.md", timeout=5, retries=0)
+            except (OSError, ValueError):
+                continue
+            if response.ok:
+                text = response.body[:16384].decode("utf-8", errors="replace")
+                text = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", text, flags=re.S)
+                item["summary"] = "Hugging Face README: " + feeds.strip_html(text)[:1100]
+
+
 def collect(store, sources, cfg, verbose=False):
     """Fetch every enabled source and store new items. Returns stats."""
     stats = {"sources": 0, "ok": 0, "failed": 0, "fetched": 0, "new": 0,
@@ -540,6 +563,8 @@ def collect(store, sources, cfg, verbose=False):
             with http.request_budget(float(cfg.get("source_time_budget_seconds", 45))):
                 items, error, validators = fetch_source(
                     source, etag=state.get("etag"), last_modified=state.get("last_modified"))
+                if not error:
+                    enrich_model_tips(store, items, source)
         except Exception as exc:
             items, error, validators = [], "%s: %s" % (type(exc).__name__, exc), {}
         if source.get("type") == "pricing" and not error:
@@ -713,7 +738,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
         "SELECT nid FROM repeat_failures WHERE last_send_id=? AND failures>=?", (last_send_id, max_failures))}
     recent = recent_sent(store, cfg) if live else []
     def evidence(row):
-        return (schedule_priority(row, cfg, user_rules), bool(index.get(row["source"], {}).get("official")),
+        return (priority_report(row, cfg, user_rules), bool(index.get(row["source"], {}).get("official")),
                 bool(row.get("summary")))
     def remember_ready(row, verdict):
         story = row.get("story_id")
@@ -760,6 +785,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                    and scoring.developer_guide(r), reverse=True)
     general.sort(key=lambda r: priority(user_rules, r) not in ("less", "digest")
                  and scoring.specialized_launch(r), reverse=True)
+    general.sort(key=lambda r: scoring.market_roundup(r) and priority(user_rules, r) not in ("more", "urgent"))
     # Different URLs may cover one story; spend protected slots on distinct events.
     event_slots = []
     stories = set()
@@ -773,7 +799,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     turn = int(store.kv_get("editor_shortlist_turn", "0")) % len(lanes)
     ordered = []
     for row in eligible:
-        if schedule_priority(row, cfg, user_rules) and not story_view(store, row.get("story_id"), references)["sent_nid"]:
+        if (not (row.get("extra") or {}).get("announcement")
+                and priority_report(row, cfg, user_rules)
+                and not story_view(store, row.get("story_id"), references)["sent_nid"]):
             row["_schedule_priority"] = True
             ordered.append(row)
             break
@@ -783,7 +811,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 and not story_view(store, row.get("story_id"), references)["sent_nid"]):
             row["_schedule_priority"] = fresh_launch(row)
             ordered.append(row)
-    ordered.sort(key=lambda row: row["_schedule_priority"], reverse=True)
+    ordered.sort(key=lambda row: (row["_schedule_priority"], bool((row.get("extra") or {}).get("announcement"))),
+                 reverse=True)
     priority_waiting = bool(ordered)
     ids = {row["nid"] for row in ordered}
     while any(lanes):
@@ -1139,7 +1168,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
                 continue
         age = item_age_hours(row)
         breaking = is_breaking_now(value, base, row, cfg, weights, stats, age, verdict)
-        if verdict and not unseen and verdict.get("verdict") == "send" and schedule_priority(row, cfg, user_rules):
+        if verdict and not unseen and verdict.get("verdict") == "send" and priority_report(row, cfg, user_rules):
             breaking = True
         if (template or announcement or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True

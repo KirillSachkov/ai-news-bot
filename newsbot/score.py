@@ -83,8 +83,12 @@ _PARODY = re.compile(r"\b(?:parody|satire|april fools?)\b|пароди|перв�
 _GUIDE = re.compile(r"^(?:how to |a guide to |a survey of |tutorial[: ]|как (?:защитить|взломать)|инструкция)", re.I)
 
 
+def parody(title):
+    return bool(_PARODY.search(title))
+
+
 def event_topic(item):
-    if _GUIDE.search(item.get("title") or "") or _PARODY.search(item.get("title") or ""):
+    if _GUIDE.search(item.get("title") or "") or parody(item.get("title") or ""):
         return None
     text = (item.get("title") or "") + " " + (item.get("summary") or "")[:800]
     return next((name for name, (subject, event) in _EVENT_PATTERNS.items()
@@ -361,6 +365,12 @@ def developer_guide(item):
     return (not uncertain_event(item) and practical_idea(item)
             and bool(re.search(r"\b(?:guide|cookbook tutorial|how to|tutorial|walkthrough|гайд|руководство)\b",
                                title, re.I)))
+
+
+def market_roundup(item):
+    return item.get("source") == "gnews_ai_en" and bool(re.search(
+        r"\b(?:stocks?|stock market|price targets?|analyst ratings?|shares (?:rise|fall|jump|drop)|"
+        r"nasdaq|nyse|earnings|market cap)\b", item.get("title") or "", re.I))
 
 
 def specialized_launch(item):

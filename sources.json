@@ -1,6 +1,16 @@
 {
   "sources": [
     {
+      "name": "deepseek_updates",
+      "type": "listing",
+      "group": "ai_lab",
+      "weight": 1.6,
+      "url": "https://api-docs.deepseek.com/updates",
+      "limit": 10,
+      "tier": "fast",
+      "official": true
+    },
+    {
       "name": "claude_dev",
       "tier": "fast",
       "type": "rss",

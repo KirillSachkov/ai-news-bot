@@ -288,3 +288,31 @@ class SourceExpansion(StoreCase):
                 self.assertEqual(corrected["summary"], "Original" if case == "existing" else "")
                 self.assertEqual(corrected["published"], row["published"] if case == "different-title"
                                  else "2026-12-12T03:59:00+00:00")
+
+    def test_deepseek_changelog_uses_dated_headings_only(self):
+        body = """<h2 id="date-2026-12-14">Date: 2026-12-14<a href="#date">#</a></h2>
+          <h3 id="new">DeepSeek-V4.1-Flash-1214 Update<a href="#new">#</a></h3>
+          <p>DeepSeek-V9 Release</p><h3>Opening up the search API</h3>
+          <h2>Date: 2026-10-17</h2><h3>DeepSeek-V4.1-Flash-1017 Update</h3>"""
+        source = SOURCES["deepseek_updates"]
+        self.assertEqual(source["tier"], "fast")
+        with patch.object(feeds, "fetch", return_value=http.FetchResult(200, body.encode(), {})):
+            items, error, _ = pipeline.fetch_source(source)
+        self.assertIsNone(error)
+        first, second = items
+        self.assertEqual((first["published"], first["extra"]["date_precision"]),
+                         ("2026-12-14T00:00:00+00:00", "day"))
+        self.assertEqual(first["title"], "DeepSeek-V4.1-Flash-1214 Update")
+        self.assertNotEqual(first["url"], second["url"])
+        self.assertTrue(pipeline.confirmed(dict(first, published=iso()), source, CFG))
+        self.assertEqual(self.collect("deepseek_updates", "<html>error</html>")["failed"], 1)
+
+    def test_partial_or_undated_changelog_cannot_confirm_a_model(self):
+        for heading in ("<h3>DeepSeek-V9 <em>preview</em></h3>", "<h3>DeepSeek-V9",
+                        "<h2>Roadmap</h2><h3>DeepSeek-V9</h3>"):
+            with self.subTest(heading=heading):
+                body = ("<h2>Date: 2026-12-14</h2>" + heading).encode()
+                with patch.object(feeds, "fetch", return_value=http.FetchResult(200, body, {})):
+                    items, error, _ = pipeline.fetch_source(SOURCES["deepseek_updates"])
+                self.assertEqual(items, [])
+                self.assertTrue(error)

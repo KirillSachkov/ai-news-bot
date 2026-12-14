@@ -96,8 +96,61 @@ class Listing(HTMLParser):
                                                 summary="", published=published, extra=extra)
 
     def parse(self, body):
+        if self.host == "api-docs.deepseek.com":
+            return DeepSeekUpdates(self.base).parse(body)
         self.feed(body.decode("utf-8"))
         self.close()
         if not self.items:
             raise ValueError("no dated articles in listing")
         return list(self.items.values())
+
+
+class DeepSeekUpdates(HTMLParser):
+    """The changelog groups model and unrelated API changes under each date."""
+
+    def __init__(self, base):
+        super().__init__()
+        self.base = base
+        self.day = None
+        self.heading = None
+        self.items = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("h2", "h3"):
+            self.heading = tag
+            self.text = ""
+            self.anchor = False
+            if tag == "h2":
+                self.day = None
+        elif tag == "a":
+            self.anchor = True
+
+    def handle_data(self, data):
+        if self.heading and not self.anchor:
+            self.text += data
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self.anchor = False
+        if tag != self.heading:
+            return
+        data = self.text.strip()
+        if self.heading == "h2":
+            date = re.fullmatch(r"Date: (\d{4}-\d{2}-\d{2})", data)
+            self.day = date[1] if date else None
+        if self.heading == "h3" and self.day:
+            model = re.fullmatch(r"(DeepSeek-[VR]\d+(?:\.\d+)*(?:-(?:Pro|Flash|\d{4}))*)(?: Update| Release)?",
+                                 data, re.I)
+            published, extra = publication_date(self.day)
+            if model and published:
+                url = f"{self.base}?model={model[1]}&date={self.day}#date-{self.day}"
+                self.items.append(dict(uid=url, url=url, published=published, extra=extra,
+                                       title=data, summary=""))
+        self.heading = None
+
+    def parse(self, body):
+        self.feed(body.decode("utf-8"))
+        self.close()
+        if not self.items:
+            raise ValueError("no dated DeepSeek models in changelog")
+        return self.items

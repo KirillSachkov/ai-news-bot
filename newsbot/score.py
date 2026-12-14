@@ -363,6 +363,12 @@ def developer_guide(item):
                                title, re.I)))
 
 
+def market_roundup(item):
+    return item.get("source") == "gnews_ai_en" and bool(re.search(
+        r"\b(?:stocks?|stock market|price targets?|analyst ratings?|shares (?:rise|fall|jump|drop)|"
+        r"nasdaq|nyse|earnings|market cap)\b", item.get("title") or "", re.I))
+
+
 def specialized_launch(item):
     """Media reports compete for ordinary assessment, never the official reserve."""
     title = item.get("title") or ""

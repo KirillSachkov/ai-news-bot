@@ -223,11 +223,10 @@ class Runner:
             kind = json.loads(self.store.kv_get("digest_inflight")).get("kind", "digest")
             if kind == "news" and not self.cfg.get("ordinary_sound"):
                 silent = True
-            if kind != "digest":
-                row = pipeline.resolve_article_link(self.store, row, self.verbose)
-                if pipeline.too_old_to_send(row, self.cfg):
-                    self.store.finish_digest(False, discard="stale")
-                    continue
+            row = pipeline.prepare_delivery(self.store, row, self.verbose)
+            if pipeline.too_old_to_send(row, self.cfg):
+                self.store.finish_digest(False, discard="stale")
+                continue
             text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
             if text and kind == "idea":
                 silent = True
@@ -262,6 +261,7 @@ class Runner:
         lines = ["🌙 <b>Вечерняя подборка · %s</b>" % now.strftime("%d.%m")]
         rows, buttons, titles = [], [], []
         for _, _, row in selected:
+            row = pipeline.prepare_delivery(self.store, row, self.verbose)
             copy = render.article_copy(row, pipeline.get_verdict(self.store, row["nid"]))
             link = render.source_link(row["url"])
             if not copy or not link or pipeline.too_old_to_send(row, self.cfg):
@@ -281,6 +281,8 @@ class Runner:
             rows.append(row)
             lines.append(line)
             buttons.append(button)
+        if any(pipeline.too_old_to_send(row, self.cfg) for row in rows):
+            return
         if not self.store.reserve_digest(rows, day, kind="evening", last_send_id=last_id):
             return
         try:

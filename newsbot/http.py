@@ -266,7 +266,36 @@ def google_news_url(url, timeout=20):
                           body.replace('\\"', '"'))
         if not match:
             return None
-        resolved = match.group(1).replace("\\/", "/")
+        encoded = match.group(1).replace("\\\\", "\\")
+        resolved = json.loads('"' + encoded + '"')
         return None if "news.google.com" in resolved else resolved
     except Exception:
         return None
+
+
+def publisher_html(url):
+    """Read one bounded HTTPS page. Pin a public address and never follow redirects."""
+    import ipaddress
+    import socket
+    import subprocess
+
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        if (parts.scheme != "https" or not host or parts.netloc.lower() != host
+                or not re.fullmatch(r"[a-z0-9.-]+", host) or host == "news.google.com"):
+            return ""
+        address = ipaddress.IPv4Address(socket.gethostbyname(host))
+        if not address.is_global or address.is_multicast or address.is_reserved:
+            return ""
+        result = subprocess.run([
+            "curl", "-q", "--silent", "--fail", "--globoff", "--noproxy", "*",
+            "--proto", "=https", "--max-time", "5", "--max-filesize", "2097152",
+            "--connect-to", f"::{address}:443", "--user-agent", BROWSER_UA,
+            "--write-out", "%{http_code}", "--url", url,
+        ], stdout=subprocess.PIPE, timeout=6)
+        if result.returncode == 0 and result.stdout.endswith(b"200"):
+            return result.stdout[:-3].decode("utf-8", "replace")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return ""

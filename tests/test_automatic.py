@@ -27,6 +27,31 @@ class Automatic(StoreCase):
     def case(self, name="Audio diarization for AI agents", **kwargs):
         return self.add(name, source="tools", group="author", verdict=judged(8, rubric="tool"), **kwargs)
 
+    def test_digest_checks_original_publication_before_sending(self):
+        old = self.add("Anthropic IPO", source="gnews_ai_en", verdict=judged(8))
+        new = self.add("New AI model", source="gnews_ai_ru", verdict=judged(8))
+        self.store.reserve_digest([self.store.item(old), self.store.item(new)], "today")
+        now = datetime.now(timezone.utc).isoformat()
+        pages = ['<script type="application/ld+json">{"@type":"NewsArticle",'
+                 '"datePublished":"2020-11-19T00:44:00Z","dateModified":"%s"}</script>' % now,
+                 '<meta content="%s" property="article:published_time">' % now]
+        with patch("newsbot.http.publisher_html", side_effect=pages):
+            self.assertEqual(self.runner.send_reserved(), 1)
+        self.assertIn("New AI model", self.tg.messages[0][1])
+        self.assertEqual(self.store.item(old)["status"], "stale")
+
+    def test_evening_skips_resubmitted_hn_article_and_unverified_news(self):
+        self.add("Rackspace shuts down Spot", source="hn_new", verdict=judged(8))
+        self.add("Unknown date", source="gnews_ai_en", verdict=judged(8))
+        self.add("Show HN: Audio assistant", source="hn_show", verdict=judged(8))
+        with patch("newsbot.http.publisher_html", side_effect=[
+                '<meta property="article:published_time" content="2020-11-24T16:37:30-05:00">', ""]):
+            self.evening()
+        text = self.tg.messages[0][1]
+        self.assertIn("Audio assistant", text)
+        self.assertNotIn("Rackspace", text)
+        self.assertNotIn("Unknown date", text)
+
     def test_practical_card_without_command_or_normal_slot(self):
         self.store.kv_set("next_ordinary_check", 9999999999)
         self.case()

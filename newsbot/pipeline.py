@@ -495,6 +495,10 @@ def too_old_to_send(item, cfg):
     published = item_age_hours(item)
     if published is None or not earliest <= published <= limit:
         return True
+    if "original_published" in item:
+        original = item_age_hours({"published": item["original_published"]})
+        if original is None or not earliest <= original <= limit:
+            return True
     age = freshness_age(item)
     return age is None or not earliest <= age <= limit
 
@@ -1264,13 +1268,13 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
 # --------------------------------------------------------------------------- #
 
 def resolve_article_link(store, row, verbose=False):
-    from .http import final_url, google_news_url
+    from .http import google_news_url
     url = row.get("url") or ""
     # Aggregator feeds hand out redirect blobs; resolve once at send time so
     # the reader gets the publisher's real article link — in the card text,
     # where it can be copied, and on the button.
-    if "news.google.com" in url:
-        resolved = google_news_url(url) or final_url(url)
+    if url.startswith("https://news.google.com/"):
+        resolved = google_news_url(url, timeout=4)
         if resolved and "news.google.com" not in resolved:
             store.set_url(row["nid"], resolved)
             row = dict(row)
@@ -1280,11 +1284,24 @@ def resolve_article_link(store, row, verbose=False):
     return row
 
 
+def prepare_delivery(store, row, verbose=False):
+    from .publication import original_date
+    row = resolve_article_link(store, row, verbose)
+    source = row["source"]
+    external_hn = (source.startswith("hn_") and source != "hn_show"
+                   and not row["title"].lower().startswith("show hn:")
+                   and not row["url"].startswith("https://news.ycombinator.com/item?"))
+    if source.startswith("gnews_") or external_hn:
+        stamp = original_date(http.publisher_html(row["url"]))
+        row = dict(row, original_published=stamp)
+    return row
+
+
 def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
     sent = 0
     for value, breaking, row in chosen:
         verdict = get_verdict(store, row["nid"])
-        row = resolve_article_link(store, row, verbose)
+        row = prepare_delivery(store, row, verbose)
         text = render.item_card(row, verdict=verdict, breaking=breaking)
         if not text or too_old_to_send(row, cfg):
             continue

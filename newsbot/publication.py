@@ -2,20 +2,24 @@
 import json
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+from urllib.parse import urldefrag
 
 
 class Publication(HTMLParser):
-    def __init__(self):
+    def __init__(self, url):
         super().__init__()
+        self.url = urldefrag(url).url
         self.dates = []
+        self.in_body = False
         self.structured = False
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         if tag == "script":
             self.structured = values.get("type") == "application/ld+json"
-        if tag == "meta" and (values.get("property") == "article:published_time"
-                              or values.get("itemprop") == "datePublished"):
+        if tag == "body":
+            self.in_body = True
+        if tag == "meta" and not self.in_body and values.get("property") == "article:published_time":
             self.dates.append(values.get("content"))
 
     def handle_endtag(self, tag):
@@ -40,11 +44,16 @@ class Publication(HTMLParser):
                 if "datePublished" in node and any(
                         isinstance(kind, str) and kind.endswith(("Article", "BlogPosting"))
                         for kind in kinds):
-                    self.dates.append(node["datePublished"])
+                    page = node.get("mainEntityOfPage")
+                    if isinstance(page, dict):
+                        page = page.get("@id") or page.get("id")
+                    link = node.get("url") or page or node.get("@id")
+                    if isinstance(link, str) and urldefrag(link).url == self.url:
+                        self.dates.append(node["datePublished"])
 
 
-def original_date(html):
-    parser = Publication()
+def original_date(html, url):
+    parser = Publication(url)
     try:
         parser.feed(html)
         dates = [datetime.fromisoformat(value.replace("Z", "+00:00")) for value in parser.dates]

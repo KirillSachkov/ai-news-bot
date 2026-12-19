@@ -32,7 +32,7 @@ class Automatic(StoreCase):
         new = self.add("New AI model", source="gnews_ai_ru", verdict=judged(8))
         self.store.reserve_digest([self.store.item(old), self.store.item(new)], "today")
         now = datetime.now(timezone.utc).isoformat()
-        pages = ['<script type="application/ld+json">{"@type":"NewsArticle",'
+        pages = ['<script type="application/ld+json">{"@type":"NewsArticle","url":"https://example.com/1",'
                  '"datePublished":"2020-11-19T00:44:00Z","dateModified":"%s"}</script>' % now,
                  '<meta content="%s" property="article:published_time">' % now]
         with patch("newsbot.http.publisher_html", side_effect=pages):
@@ -51,6 +51,17 @@ class Automatic(StoreCase):
         self.assertIn("Audio assistant", text)
         self.assertNotIn("Rackspace", text)
         self.assertNotIn("Unknown date", text)
+
+    def test_recommended_story_cannot_supply_missing_publication_date(self):
+        nid = self.add("Rackspace Spot", source="hn_new", verdict=judged(8))
+        self.store.reserve_digest([self.store.item(nid)], kind="news")
+        graph = [{"@type": "NewsArticle", "url": self.store.item(nid)["url"]},
+                 {"@type": "NewsArticle", "url": "https://example.com/other",
+                  "datePublished": datetime.now(timezone.utc).isoformat()}]
+        page = '<script type="application/ld+json">%s</script>' % json.dumps({"@graph": graph})
+        with patch("newsbot.http.publisher_html", return_value=page):
+            self.assertEqual(self.runner.send_reserved(), 0)
+        self.assertFalse(self.tg.messages)
 
     def test_practical_card_without_command_or_normal_slot(self):
         self.store.kv_set("next_ordinary_check", 9999999999)

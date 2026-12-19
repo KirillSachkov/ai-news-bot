@@ -21,5 +21,12 @@ class Publication(unittest.TestCase):
 
     def test_related_video_does_not_date_an_undated_article(self):
         from newsbot.publication import original_date
-        page = '<script type="application/ld+json">{"@type":"VideoObject","datePublished":"2026-12-19T10:00:00Z"}</script>'
-        self.assertIsNone(original_date(page))
+        page = '<script type="application/ld+json">{"@type":"VideoObject","url":"https://example.com/1","datePublished":"2026-12-19T10:00:00Z"}</script>'
+        self.assertIsNone(original_date(page, "https://example.com/1"))
+
+    def test_publisher_identifies_article_by_main_page(self):
+        from newsbot.publication import original_date
+        page = ('<script type="application/ld+json">{"@type":"NewsArticle",'
+                '"mainEntityOfPage":{"@id":"https://example.com/1"},'
+                '"datePublished":"2026-11-24T16:37:30-05:00"}</script>')
+        self.assertEqual(original_date(page, "https://example.com/1"), "2026-11-24T21:37:30+00:00")

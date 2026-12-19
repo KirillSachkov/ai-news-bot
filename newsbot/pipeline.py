@@ -1292,7 +1292,7 @@ def prepare_delivery(store, row, verbose=False):
                    and not row["title"].lower().startswith("show hn:")
                    and not row["url"].startswith("https://news.ycombinator.com/item?"))
     if source.startswith("gnews_") or external_hn:
-        stamp = original_date(http.publisher_html(row["url"]))
+        stamp = original_date(http.publisher_html(row["url"]), row["url"])
         row = dict(row, original_published=stamp)
     return row
 

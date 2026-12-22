@@ -123,22 +123,15 @@ CI, merge and deployment. A worker completion message or a closed Issue alone do
 
 ## Skill ownership
 
-Portable procedures are whole-folder copies of
-[Agent Kit](https://github.com/KirillSachkov/agent-kit) pinned to
-`b1608ac14d8f934a8686a0c583f1110466a18b18`: `implement`, `implement-spec`, `tdd`,
-`code-review` and `setup-matt-pocock-skills`. The explicit selection is in
-[the manifest](../.agents/skills-manifest.json); [the installer lock](../.agents/skills-lock.json)
-records provider, revision and complete installed identities, including notices and native metadata.
-The installer copies references, licenses and attribution with each folder. Keep these copies unchanged;
-select a new full source commit and preview before installing an update with Agent Kit's `tools/skills.py`.
-Use its `check` command after installation. Ignored installer backups retain previous folders and locks.
-Runtime discovery needs only this repository, without a provider checkout or a Home installation.
+Common procedures are copies installed from Kirill's private skill library in Home (`skills/skills.json`):
+`code-review`, `codebase-design`, `diagnosing-bugs`, `implement`, `implement-spec`, `prototype` and `tdd`
+from [Agent Kit](https://github.com/KirillSachkov/agent-kit). Each folder carries its license.
+Leave the copies unchanged: change the procedure in Agent Kit, then run the library's `sync`.
+Runtime discovery needs only this repository.
 
 The local `classify-change` folder has no counterpart in this Agent Kit version. It remains a
 project-owned procedure, byte-for-byte preserved under [its legacy identity record](../.agents/skills/lock.json).
-That record now covers only this retained folder; it is not an Agent Kit installer lock.
-The old five-folder records were replaced only after exact tracked-folder adoption and canonical
-installation. Classification remains deferred under [WORKFLOW.md](../WORKFLOW.md).
+That record covers only this folder. Classification remains deferred under [WORKFLOW.md](../WORKFLOW.md).
 Read [classification setup](agents/classification-setup.md) when reassessing that choice;
 installation never enables it or grants authority. An enabled project invokes the local classifier
 before implementation, after initial implementation and before a protected boundary, using the
@@ -146,13 +139,10 @@ trusted target policy rather than candidate rules. Preserve both independent ass
 
 Project policy lives in this procedure, root `AGENTS.md`, `WORKFLOW.md` and the linked project docs.
 Portable skill updates do not alter starts, autonomy, accepted test boundaries, review/commit order,
-tracker, session isolation or delivery authority. Installing setup does not invoke it. Keep the existing
-root instruction entry and Claude directory alias; verify runtime loading before removing compatibility
-entrypoints. Setup changes to language, tracker, domain layout or authority require their existing owner
+tracker, session isolation or delivery authority. Keep the root instruction entry and the Claude
+directory alias. Changes to language, tracker, domain layout or authority require their existing owner
 choice; reuse approved choices. Keep glossary and ADR names until an agreed migration updates consumers.
-The setup templates are examples, not new project policy.
 
 Canonical installed skills are regular files under `.agents/skills/`; `.claude/skills` links there for
 Claude discovery. Both implementation entrypoints retain model-invocable native metadata. This is
-local discovery; cloud tasks still verify their own access. There is no `ask-matt` reference or installed
-advisor in this project, so no advisor rename or additional installation is needed.
+local discovery; cloud tasks still verify their own access.

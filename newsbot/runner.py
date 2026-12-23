@@ -25,7 +25,7 @@ import traceback
 import queue
 from datetime import datetime, timedelta, timezone
 
-from . import pipeline, render, preferences, reader
+from . import pipeline, render, preferences, reader, comparison
 from .store import Store, utc_now
 
 HELP = (
@@ -37,7 +37,7 @@ HELP = (
     "\n/digest – подборка · /last – история"
     "\n/profile – интересы. Напиши пожелание обычным сообщением. /undo отменит последнее изменение."
     "\n/settings – частота · /pause · /resume · /mute 2"
-    "\n/status – доставка · /coverage – охват · /sources – источники"
+    "\n/status – доставка · /weekly – сверка · /coverage – охват · /sources – источники"
 )
 MENU = [[("Лента", "/feed"), ("Идеи", "/ideas"), ("Для постов", "/saved")],
         [("Настройки", "/settings"), ("Мои интересы", "/profile")]]
@@ -314,6 +314,20 @@ class Runner:
             raise
         self.store.finish_digest(True)
 
+    def weekly_report(self):
+        if (not self.chat_id or not comparison.channels(self.cfg) or self.is_paused()
+                or not self.store.kv_get("bootstrap_done") or not self.store.kv_get("comparison_updated")
+                or not self.cfg.get("weekly_report", True)):
+            return
+        due = self.store.kv_get("weekly_due")
+        if due and utc_now() < due:
+            return
+        # Reserve the week before sending. On timeout /weekly is still available.
+        self.store.kv_set("weekly_due", (datetime.now(timezone.utc)+timedelta(days=7)).isoformat())
+        if due:
+            for part in render.message_parts(comparison.report(self.store)):
+                self.tg.send_message(self.chat_id, part, silent=True)
+
     def scheduled_digest(self):
         if not self.chat_id or not self.cfg.get("digest_mode") or self.is_paused() or not self.store.kv_get("bootstrap_done"):
             return
@@ -405,6 +419,12 @@ class Runner:
                     self.cfg, verbose=self.verbose, llm=self.llm)
                 self.next_fetch = 0.0
 
+        if (message.get("forward_origin") or message.get("forward_date")
+                or re.match(r"https?://", text)):
+            reply, topics = comparison.forwarded(self.store, message, self.cfg)
+            buttons = [[(preferences.TOPIC_NAMES[t]+" чаще", "more|" + t)] for t in topics[:3]]
+            self.tg.send_message(chat_id, reply, keyboard=controls(buttons) if buttons else None, silent=True)
+            return
         command = text.split()[0].split("@")[0].lower() if text else ""
         if command in ("/start", "/help"):
             self.tg.send_message(chat_id, "Привет. Я присылаю новости по ИИ и разработке.\n\n" + HELP,
@@ -449,6 +469,9 @@ class Runner:
                 self.tg.send_message(chat_id, "Сохранил контрольное событие для /coverage.")
             except (ValueError, IndexError):
                 self.tg.send_message(chat_id, "/control URL_первоисточника [ГГГГ-ММ-ДД] [канал]")
+        elif command == "/weekly":
+            for part in render.message_parts(comparison.report(self.store)):
+                self.tg.send_message(chat_id, part, silent=True)
         elif command == "/coverage":
             for part in render.message_parts(render.coverage(self.store)):
                 self.tg.send_message(chat_id, part)
@@ -471,6 +494,8 @@ class Runner:
         elif command == "/settings":
             import json
             limits = dict(LIMITS)
+            if comparison.channels(self.cfg):
+                limits["weekly_report"] = ("Сверка раз в неделю", 0, 1)
             if self.cfg.get("ordinary_interval_seconds"):
                 del limits["digest_hour_msk"]
                 limits.update(ideas_per_day=("Идеи", 0, 4), evening_items=("Вечером", 0, 4),
@@ -492,6 +517,11 @@ class Runner:
                     [("Пауза", "/pause"), ("Тишина 2 ч", "/mute 2"), ("8 ч", "/mute 8")]]
             for key, (label, low, high) in limits.items():
                 current = self.cfg.get(key, low)
+                if key == "weekly_report":
+                    current = int(self.cfg.get(key, True))
+                    rows.append([("Отключить недельный отчёт" if current else "Включить недельный отчёт",
+                                  "/settings weekly_report %d" % (1-current))])
+                    continue
                 if key == "learning":
                     current = int(self.cfg.get(key, True))
                     rows.append([("Отключить обучение" if current else "Включить обучение",
@@ -570,6 +600,13 @@ class Runner:
         if data in commands or re.fullmatch(r"/settings [a-z_]+ [0-9]{1,2}", data):
             self.tg.answer_callback(callback_id, "")
             self.handle_message({"chat":{"id":chat_id}, "text":data})
+            return
+        if data.startswith("more|") and data[5:] in preferences.TOPIC_NAMES:
+            topic = preferences.TOPIC_NAMES[data[5:]]
+            rule = topic + " чаще"
+            existing = preferences.rules(self.store)
+            saved = (existing and existing[-1]["text"] == rule) or preferences.save(self.store, rule)
+            self.tg.answer_callback(callback_id, rule + " · /undo для отмены" if saved else "Нет места для правила")
             return
         draft = re.fullmatch(r"draft[|]([1-9][0-9]{0,17})", data)
         if draft:
@@ -674,6 +711,8 @@ class Runner:
     def channel_post(self, message):
         chat = message.get("chat") or {}
         channel_id = chat.get("id")
+        if comparison.handle(chat.get("username")) in comparison.channels(self.cfg):
+            return
         if (chat.get("type") != "channel" or channel_id not in self.cfg.get("authorized_channel_ids", [])
                 or message.get("forward_origin") or message.get("has_protected_content")):
             return
@@ -736,6 +775,9 @@ class Runner:
             self._worker_editor = copy(self.llm)
             self._worker_editor.store = self._worker_store
         self.start_worker()
+        if comparison.channels(self.cfg):
+            threading.Thread(target=comparison.monitor, args=(self.store.path, self.cfg, self._stop),
+                             name="comparison", daemon=True).start()
         try:
             while True:
                 # Separate guards: a card that fails to render or send must not
@@ -744,6 +786,7 @@ class Runner:
                     self.finish_collections()
                     self.maybe_deliver()
                     self.scheduled_digest()
+                    self.weekly_report()
                 except KeyboardInterrupt:
                     raise
                 except Exception:

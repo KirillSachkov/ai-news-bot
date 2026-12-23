@@ -160,3 +160,13 @@ class Authors(StoreCase):
         verdict = {"summary_ru":"В группе работали от 6 до 16 агентов.",
                    "angles":[dict(kind="measurement", evidence="6 and 16", text="В группе от 6 до 16 участников.")]}
         self.assertFalse(render.article_angles(item, verdict))
+
+    def test_draft_starts_with_a_separate_hook_and_keeps_source(self):
+        item = {"url":"https://example.com/a","title":"Масштаб работы агентов"}
+        verdict = judged(9, summary_ru="Исследователи описали работу команд.",
+                         hook_ru="Сколько агентов работает одновременно?")
+        post = render.item_card(item, verdict, draft=True)
+        self.assertIn("Сколько агентов", post)
+        self.assertNotIn("Сколько агентов", render.item_card(item, verdict))
+        self.assertIn("https://example.com/a", post)
+        self.assertNotIn("Источник ·", post)

@@ -73,6 +73,10 @@ def build(args, need_telegram=False):
     load_env()
     sources_path, config_path, db_path = paths(args)
     cfg = load_json(config_path, {})
+    if os.getenv("COMPARISON_CHANNELS"):
+        cfg["comparison_channels"] = os.environ["COMPARISON_CHANNELS"].replace(",", " ").split()
+    if os.getenv("OWNER_CHANNEL"):
+        cfg["owner_channel"] = os.environ["OWNER_CHANNEL"]
     for key, value in (cfg.get("settings") or {}).items():
         cfg.setdefault(key, value)
     sources = load_json(sources_path, {"sources": []})["sources"]
@@ -317,6 +321,7 @@ def cmd_run(args):
             ("pause", "Пауза"),
             ("mute", "Тишина на два часа"),
             ("resume", "Возобновить доставку"),
+            ("weekly", "Опережение и пропуски за неделю"),
             ("coverage", "Охват и скорость"),
             ("status", "Состояние доставки"),
             ("sources", "Источники"),

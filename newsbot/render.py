@@ -201,7 +201,14 @@ def item_card(item, verdict=None, breaking=False, draft=False):
         link += '\n<a href="https://developers.openai.com/api/docs/guides/latest-model">Гайд по актуальной модели GPT</a>'
     if (item.get("extra") or {}).get("author_article"):
         link += " · " + esc((item.get("published") or "")[:10])
-    angles = [] if draft else [label + " · " + esc(text) for label, text, _ in article_angles(item, verdict)]
+    if draft:
+        hook = (verdict or {}).get("hook_ru")
+        if (isinstance(hook, str) and hook.endswith("?") and len(hook) <= 140 and russian_prose(hook)
+                and not _PRIVATE.search(hook) and not _CLAIM.search(hook) and not uncertain_event(item)
+                and not re.search(r"\d", hook)):
+            title = hook
+        return "\n\n".join([esc(title), *map(esc, paragraphs), link])
+    angles = [label + " · " + esc(text) for label, text, _ in article_angles(item, verdict)]
     return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), *angles, "Источник · " + link])
 
 

@@ -708,21 +708,27 @@ def collect(store, sources, cfg, verbose=False):
 
 def measured_lead(row, verdict):
     """Offer one intact observation for review, preserving the editor's skip and score."""
+    noise = re.compile(r"funding|raises? \$|valuation|investment|vulnerabilit|cve-|scanner|benchmark|"
+                       r"forecast|simulat|hypothetical|predict|\bexpect|\b(?:will|would|could|might|may)\b|"
+                       r"next (?:year|month|week)", re.I)
     if (verdict.get("score") != 6 or not (row.get("extra") or {}).get("author_article")
-            or re.search(r"funding|raises? \$|valuation|investment|vulnerabilit|cve-|scanner|benchmark|forecast|simulat",
-                         row["title"], re.I)):
+            or noise.search(row["title"])):
         return verdict
+    unit = r"(?:agents|subagents|teams|ensembles)"
+    duration = r"\d+(?:[-–]\d+)? (?:days?|weeks?|months?)\b"
     for quote in re.split(r"(?<=[.!?])\s+", " ".join((row.get("summary") or "").split())):
         if (not 40 <= len(quote) <= 300 or not quote.endswith(".")
-                or re.search(r"https?://|would|could|forecast|simulat|hypothetical|benchmark", quote, re.I)):
+                or noise.search(quote) or re.search(r"https?://", quote, re.I)):
             continue
-        usage = (re.search(r"\b(?:agents?|subagents?|teams?|ensembles?)\b", quote, re.I)
-                 and re.search(r"\d[\d,]* (?:\w+ ){0,5}active\b", quote, re.I)
-                 and not re.fullmatch(r"(?:19|20)\d\d", "".join(re.findall(r"\d", quote)))
-                 and re.search(r"\b(?:hour|day|week)\b", quote, re.I)
-                 and re.search(r"\b(?:average|median)\b", quote, re.I))
-        plans = (re.search(r"\b(?:our|we)\b.*\b(?:roadmaps?|plans?|projects?)\b.*\btook\b", quote, re.I)
-                 and len(re.findall(r"\d+ (?:days?|weeks?|months?)\b", quote, re.I)) >= 2)
+        usage = (re.search(r"\b(?:hour|day|week)\b", quote, re.I)
+                 and re.search(r"\b(?:average|median)\b", quote, re.I)
+                 and re.search(rf"\b\d[\d,]* active {unit} (?:worked|ran|were|processed)\b|"
+                               rf"\b\d[\d,]* {unit} (?:were|had been) active\b|"
+                               rf"\b{unit} (?:were|had been) active\b.{{0,100}}\d[\d,]* of which "
+                               r"(?:were|had been) active\b", quote, re.I))
+        plans = re.search(rf"\bour first (?:roadmap|plan|project) took {duration}.{{0,50}}"
+                          rf"\bthe (?:next|second|one after)(?: (?:roadmap|plan|project))? took {duration}",
+                          quote, re.I)
         if usage or plans:
             return dict(verdict, review_only=True, excerpts=[quote], angles=[], title_ru="", summary_ru="")
     return verdict

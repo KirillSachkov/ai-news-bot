@@ -301,3 +301,21 @@ class Authors(StoreCase):
             pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
         self.assertEqual(self.runner.maybe_deliver(), 0)
         self.assertTrue(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
+
+    def test_borderline_signal_needs_observed_agents_or_separate_completed_plans(self):
+        for number, quote in enumerate((
+                "On average, we expect 8,200 active agents per hour next year.",
+                "We expect an average of 500 active agents per hour next year.",
+                "On average, 8,200 active users per day asked our agents questions.",
+                "Our project took 7 weeks including 3 weeks of paperwork.",
+                "Our project took 7 weeks instead of the planned 3 weeks.",
+                "On average, 8,200 active agents worked per hour during the funding round.")):
+            with self.subTest(quote=quote):
+                self.collect("metr", ("Agent activity", f"https://metr.org/{number}", iso(), quote))
+                row, = self.store.pending()
+                with patch.object(self.editor, "_chat", return_value=(json.dumps(judged(6)), 1, 1)) as chat:
+                    pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+                selected = pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor)
+                self.store.mark(row["nid"], "dropped")
+                self.assertEqual(chat.call_count, 1)
+                self.assertFalse(selected)

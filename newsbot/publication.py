@@ -10,6 +10,8 @@ class Publication(HTMLParser):
         super().__init__()
         self.url = urldefrag(url).url
         self.dates = []
+        self.paragraphs = []
+        self.in_paragraph = False
         self.in_body = False
         self.structured = False
 
@@ -17,16 +19,23 @@ class Publication(HTMLParser):
         values = dict(attrs)
         if tag == "script":
             self.structured = values.get("type") == "application/ld+json"
+        if tag == "p":
+            self.in_paragraph = True
+            self.paragraphs.append([])
         if tag == "body":
             self.in_body = True
         if tag == "meta" and not self.in_body and values.get("property") == "article:published_time":
             self.dates.append(values.get("content"))
 
     def handle_endtag(self, tag):
+        if tag == "p":
+            self.in_paragraph = False
         if tag == "script":
             self.structured = False
 
     def handle_data(self, data):
+        if self.in_paragraph and not self.structured:
+            self.paragraphs[-1].append(data)
         if not self.structured:
             return
         try:
@@ -53,12 +62,18 @@ class Publication(HTMLParser):
 
 
 def original_date(html, url):
+    return article(html, url)[0]
+
+
+def article(html, url):
     parser = Publication(url)
     try:
         parser.feed(html)
         dates = [datetime.fromisoformat(value.replace("Z", "+00:00")) for value in parser.dates]
         if dates and all(date.tzinfo for date in dates):
-            return min(dates).astimezone(timezone.utc).isoformat()
+            paragraphs = ("".join(parts).strip() for parts in parser.paragraphs)
+            text = "\n".join(p for p in paragraphs if len(p) > 20)
+            return min(dates).astimezone(timezone.utc).isoformat(), text
     except (AssertionError, AttributeError, ValueError, OverflowError):
         pass
-    return None
+    return None, ""

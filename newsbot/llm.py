@@ -118,6 +118,8 @@ def configured_editor(store, profile, cfg):
     if provider not in {"aitunnel", "deepseek"}:
         raise ValueError("LLM_PROVIDER must be aitunnel or deepseek")
     monthly_rub = cfg.get("editor_monthly_rub")
+    if os.getenv("EDITOR_MONTHLY_RUB"):
+        monthly_rub = int(os.environ["EDITOR_MONTHLY_RUB"])
     if provider == "deepseek":
         editor = DeepSeek(store=store, profile=profile)
         editor.monthly_rub = monthly_rub
@@ -126,11 +128,11 @@ def configured_editor(store, profile, cfg):
                       base_url=os.getenv("AITUNNEL_BASE_URL") or "https://api.aitunnel.ru/v1",
                       model=os.getenv("AITUNNEL_MODEL") or "deepseek-v4.1-flash", max_tokens=650)
     editor.provider = provider
-    editor.daily_calls = int(cfg.get("editor_daily_calls", 60))
+    editor.daily_calls = int(os.getenv("EDITOR_DAILY_CALLS") or cfg.get("editor_daily_calls", 60))
     editor.pacing_burst = max(1, int(cfg.get("editor_pacing_burst", 5)))
     editor.schedule_reserve = min(max(0, int(cfg.get("editor_schedule_reserve", 0))), max(0, editor.daily_calls - 1))
     editor.monthly_rub = monthly_rub
-    editor.monthly_tokens = int(cfg.get("editor_monthly_tokens", 4000000))
+    editor.monthly_tokens = int(os.getenv("EDITOR_MONTHLY_TOKENS") or cfg.get("editor_monthly_tokens", 4000000))
     editor._resolved = editor.model
     return editor
 
@@ -467,7 +469,12 @@ class DeepSeek:
                           else "Доступное описание источника; полного материала может не быть."),
             url=item.get("url") or "",
         )
-        content, tokens_in, tokens_out = self._chat([
+        client = self
+        if extra.get("author_article"):
+            from copy import copy
+            client = copy(self)
+            client.max_tokens = max(1000, self.max_tokens)
+        content, tokens_in, tokens_out = client._chat([
             {"role": "system", "content": self.system_prompt()},
             {"role": "user", "content": prompt},
         ], schedule_priority=item.get("_schedule_priority", False))

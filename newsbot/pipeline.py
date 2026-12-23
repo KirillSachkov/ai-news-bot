@@ -553,6 +553,25 @@ def enrich_model_tips(store, items, source):
                 item["summary"] = "Hugging Face README: " + feeds.strip_html(text)[:1100]
 
 
+def enrich_article_tip(store, items, source, cfg):
+    """Bound extra network work to one promising external link per HN New poll."""
+    if source.get("type") != "hn_new":
+        return
+    from .publication import article
+    tips = [r for r in items if not r.get("summary") and not too_old_to_send(r, cfg)
+            and r["url"].startswith("https://") and not r["url"].startswith("https://news.ycombinator.com/")
+            and not r["title"].lower().startswith("show hn:") and not restricted(r, cfg)
+            and not store.exists(r["uid"]) and not store.exists_url(r["url"])]
+    if not tips:
+        return
+    score, _, tip = max((scoring.score_item(r, source, {}, cfg=cfg)[0], i, r) for i, r in enumerate(tips))
+    if score < float(cfg.get("llm_fast_floor", 5)):
+        return
+    stamp, text = article(http.publisher_html(tip["url"]), tip["url"])
+    if stamp and text and not too_old_to_send(dict(tip, original_published=stamp), cfg):
+        tip["summary"] = feeds.article_context(text, 1200)
+
+
 def collect(store, sources, cfg, verbose=False):
     """Fetch every enabled source and store new items. Returns stats."""
     stats = {"sources": 0, "ok": 0, "failed": 0, "fetched": 0, "new": 0,
@@ -575,6 +594,7 @@ def collect(store, sources, cfg, verbose=False):
                     source, etag=state.get("etag"), last_modified=state.get("last_modified"))
                 if not error:
                     enrich_model_tips(store, items, source)
+                    enrich_article_tip(store, items, source, cfg)
         except Exception as exc:
             items, error, validators = [], "%s: %s" % (type(exc).__name__, exc), {}
         if source.get("type") == "pricing" and not error:

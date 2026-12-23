@@ -101,3 +101,24 @@ class Authors(StoreCase):
         self.assertLess(value("OpenAI funding round"), value("OpenAI releases new video chat"))
         self.assertLess(value("OpenAI AI OSS scanner statistics"), value("OpenAI"))
         self.assertLess(value("OpenAI patches CVE-2026-1234"), value("OpenAI patches CVE-2026-1234 affecting millions"))
+
+    def test_before_judgment_one_promising_hn_tip_gets_verified_publisher_text(self):
+        source = next(s for s in SOURCES if s["name"] == "hn_new")
+        hits = [dict(title="Agents working with Claude Code", objectID=str(i), url=f"https://example.org/{i}",
+                     created_at=iso()) for i in range(3)]
+        page = f'<meta property="article:published_time" content="{iso()}"><article><p>Measured 32% improvement.</p></article>'
+        with patch.object(feeds, "fetch_json", return_value=({"hits":hits}, None)), \
+                patch.object(http, "publisher_html", return_value=page) as read:
+            pipeline.collect(self.store, [source], CFG)
+        self.assertEqual(read.call_count, 1)
+        self.assertTrue(any("Measured 32%" in row["summary"] for row in self.store.pending()))
+
+    def test_local_limits_apply_to_editor_without_changing_shared_configuration(self):
+        from newsbot.llm import configured_editor, LLMError
+        import os
+        with patch.dict(os.environ, {"LLM_PROVIDER":"aitunnel", "EDITOR_MONTHLY_RUB":"0",
+                                     "EDITOR_DAILY_CALLS":"42", "EDITOR_MONTHLY_TOKENS":"12345"}):
+            editor = configured_editor(self.store, "", CFG)
+            self.assertEqual((editor.daily_calls, editor.monthly_tokens), (42, 12345))
+            with self.assertRaises(LLMError):
+                editor.reserve_request([])

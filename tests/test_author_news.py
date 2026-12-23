@@ -151,3 +151,12 @@ class Authors(StoreCase):
         self.runner.handle_message({"chat":{"id":1}, "text":"Агенты обычно"})
         selected, = pipeline.select_due(self.store, SOURCES, CFG)
         self.assertEqual((selected[2]["nid"], selected[1]), (nid, False))
+
+    def test_numeric_ranges_survive_noise_and_duplicate_angles_are_omitted(self):
+        body = " ".join(f"Agent test {i} passed {i}%." for i in range(500))
+        body += " A group had between 6 and 16 active agents in an hour."
+        self.assertIn("6 and 16", feeds.article_context(body))
+        item = {"extra":{"author_article":True}, "summary":body}
+        verdict = {"summary_ru":"В группе работали от 6 до 16 агентов.",
+                   "angles":[dict(kind="measurement", evidence="6 and 16", text="В группе от 6 до 16 участников.")]}
+        self.assertFalse(render.article_angles(item, verdict))

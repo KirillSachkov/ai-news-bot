@@ -80,6 +80,13 @@ SYSTEM_PROMPT = """Ты — редактор личной ленты Кирил�
  "summary_ru": "<готовый текст поста по-русски: 1–2 коротких абзаца, 2–4 законченных предложения при достаточных фактах, без повторения заголовка и ссылок>"}
 """
 
+AUTHOR_BRIEF = """
+Сейчас оцениваешь первичный авторский материал в окне 48 часов. Ценность – самостоятельный факт внутри статьи.
+Личный рассказ участника разработки о том, как менялись сроки выполнения планов его команды, с конкретными сроками и последовательностью – отправляй с оценкой 8–9 даже без релиза, внешнего подтверждения и при философском заголовке. Передай весь ряд сроков и горизонт планирования, укажи автора и команду. Если сопоставимость объёма задач неизвестна, не выводи коэффициент роста производительности.
+В исследованиях агентов в первую очередь ищи данные о работе настоящих команд, количестве активных групп в час, составе типичной группы и времени между сообщениями человека. При наличии таких замеров вынеси их в заголовок и текст с периодом, единицами и границами наблюдения. Медиана, среднее, процентиль – разные величины. Экспериментальные тесты безопасности – отдельный ракурс. В заголовке и тексте сохраняй конкретную модель и условия теста. Не обобщай на все модели, пользователей и реальное поведение.
+Пиши понятным языком. В angles добавляй только факты, которых нет в заголовке и основном тексте. Лучше пустой список, чем повтор.
+"""
+
 USER_TEMPLATE = """Сейчас UTC: {today}
 Источник: {source} ({group})
 Заголовок: {title}
@@ -273,7 +280,7 @@ class DeepSeek:
         are hashed: a verdict formed under an older profile carries a different
         tag and the pipeline asks again instead of trusting it.
         """
-        blob = ("%s\n%s\n%s\n%s" % (self.provider, self.model, self.system_prompt(), self.base_url)).encode("utf-8")
+        blob = ("%s\n%s\n%s\n%s" % (self.provider, self.model, self.system_prompt() + AUTHOR_BRIEF, self.base_url)).encode("utf-8")
         return hashlib.sha1(blob).hexdigest()[:8]
 
     def cached(self, uid):
@@ -474,8 +481,11 @@ class DeepSeek:
             from copy import copy
             client = copy(self)
             client.max_tokens = max(1000, self.max_tokens)
+        brief = self.system_prompt()
+        if extra.get("author_article"):
+            brief += AUTHOR_BRIEF
         content, tokens_in, tokens_out = client._chat([
-            {"role": "system", "content": self.system_prompt()},
+            {"role": "system", "content": brief},
             {"role": "user", "content": prompt},
         ], schedule_priority=item.get("_schedule_priority", False))
         verdict = _loads_loose(content)

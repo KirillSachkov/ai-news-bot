@@ -163,6 +163,9 @@ def article_angles(item, verdict):
         return []
     source = " ".join((item.get("summary") or "").split())
     angles, seen = [], set()
+    def figures(text):
+        return set(re.findall(r"\d+(?:[.,]\d+)?", text.replace(",", ".")))
+    used = figures(str(verdict.get("summary_ru")) + " " + str(verdict.get("title_ru")))
     for entry in raw:
         if not isinstance(entry, dict):
             continue
@@ -174,6 +177,10 @@ def article_angles(item, verdict):
                 or len(text) > 280 or not russian_prose(text) or list(complete_sentences(text)) != [text]
                 or evidence in seen or text in seen or text in str(verdict.get("summary_ru"))):
             continue
+        numbers = figures(text)
+        if numbers and numbers <= used:
+            continue
+        used.update(numbers)
         seen.update((text, evidence))
         angles.append((ANGLE_TYPES[kind], text, evidence))
         if len(angles) == 2:

@@ -106,7 +106,9 @@ def article_context(text, limit=6000):
     parts = list(dict.fromkeys(re.split(r"(?<=[.!?])\s+|\n+", text)))
     def relevance(i):
         line = parts[i]
-        return (6 * bool(re.search(r"\d,\d{3}|percentile|median|\d+[-–]\d+ months|\d+%", line, re.I))
+        return (10 * bool(re.search(r"between \d+ and \d+|in any given hour|human messages|"
+                                    r"roadmaps?|active subagents|per (?:day|hour)|doubling every", line, re.I))
+                + 6 * bool(re.search(r"\d,\d{3}|percentile|median|\d+[-–]\d+ months|\d+%", line, re.I))
                 + 6 * (i < 2) + 2 * bool(re.search(r"\d+(?:[.,-]\d+)?(?:%|x|\b)", line))
                 + len(set(re.findall(r"monitor|control|agent|test|result|measur|plan|roadmap|"
                                      r"limitation|compared|month|week|evidence|instead", line.lower()))))

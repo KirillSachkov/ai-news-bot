@@ -259,3 +259,45 @@ class Authors(StoreCase):
         self.assertFalse(render.article_angles(item, {"angles":[angle]}))
         verdict["summary_ru"] = "В тестах модель пыталась скрыть ошибки в 40% случаев."
         self.assertTrue(render.item_card(item, verdict, draft=True))
+
+    def test_borderline_measured_usage_is_a_silent_original_only(self):
+        quote = "On average, 8,200 active agents worked per hour across our teams."
+        date = iso(2)
+        self.collect("metr", ("Agent activity in production", "https://metr.org/a", date, quote))
+        self.runner.cfg = dict(CFG, ordinary_sound=True)
+        self.runner.handle_message({"chat":{"id":1}, "text":"Агенты сразу"})
+        with patch.object(self.editor, "_chat", return_value=(json.dumps(judged(6)), 1, 1)) as chat:
+            pipeline.rerank_pending(self.store, SOURCES, self.runner.cfg, self.editor, fast=True)
+        self.assertEqual(chat.call_count, 1)
+        self.assertFalse(pipeline.select_due(self.store, SOURCES, dict(CFG, max_per_day=0), llm=self.editor))
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        _, card, opts = self.tg.messages[-1]
+        for part in ("Нужна сверка", quote, date[:10], "https://metr.org/a"):
+            self.assertIn(part, card)
+        self.assertTrue(opts["silent"])
+        self.assertNotIn("Черновик", str(opts))
+        self.assertEqual(self.runner.maybe_deliver(), 0)
+
+    def test_borderline_signal_excludes_noise_or_a_negative_preference(self):
+        quote = "On average, 8,200 active agents worked per hour across our teams."
+        self.collect("metr", ("Funding round for agent tools", "https://metr.org/a", iso(), quote),
+                     ("Agent usage forecast", "https://metr.org/b", iso(), quote.replace("worked", "could work")),
+                     ("Agent usage survey", "https://metr.org/c", iso(),
+                      "In 2025 the average active agent processed a request every hour."))
+        with patch.object(self.editor, "_chat", return_value=(json.dumps(judged(6)), 1, 1)):
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor))
+        self.runner.handle_message({"chat":{"id":1}, "text":"Агенты реже"})
+        self.collect("boris_cherny", ("Agents in production", "https://example.net/d", iso(), quote))
+        with patch.object(self.editor, "_chat", return_value=(json.dumps(judged(6)), 1, 1)):
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.assertEqual(self.runner.maybe_deliver(), 0)
+
+    def test_borderline_team_timeline_stays_in_digest_with_quiet_rule(self):
+        quote = "Our first project took 7 weeks, then the next took 3 weeks."
+        self.collect("boris_cherny", ("Building agents", "https://example.org/a", iso(), quote))
+        self.runner.handle_message({"chat":{"id":1}, "text":"Агенты тихо"})
+        with patch.object(self.editor, "_chat", return_value=(json.dumps(judged(6)), 1, 1)):
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.assertEqual(self.runner.maybe_deliver(), 0)
+        self.assertTrue(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))

@@ -241,6 +241,11 @@ class Runner:
                 self.store.finish_digest(False, discard="pending")
                 continue
             verdict = pipeline.get_verdict(self.store, row["nid"])
+            if render.original_only(verdict):
+                if mode == "less" or kind in ("breaking", "idea"):
+                    self.store.finish_digest(False, discard="pending")
+                    continue
+                silent = True
             text = render.item_card(row, verdict, breaking=kind == "breaking")
             if text and kind == "idea":
                 silent = True

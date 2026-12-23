@@ -118,9 +118,18 @@ def source_copy(item, uncertain):
     return title, ["«" + excerpt.rstrip(".") + "»."]
 
 
+def original_only(verdict):
+    return bool(verdict and verdict.get("review_only") and verdict.get("verdict") == "skip")
+
+
 def article_copy(item, verdict=None):
     """A reusable headline and paragraphs, or no news post until there is copy."""
     verdict = verdict if isinstance(verdict, dict) else {}
+    if original_only(verdict):
+        quotes = article_excerpts(item, verdict)
+        if not quotes or not (item.get("extra") or {}).get("author_article"):
+            return None
+        return "Нужна сверка с источником", ["«" + quotes[0] + "»"]
     summary = verdict.get("summary_ru")
     title = verdict.get("title_ru") or item.get("title")
     uncertain = uncertain_event(item) or bool(_TENTATIVE.search(item.get("summary") or ""))

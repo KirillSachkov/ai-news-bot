@@ -706,6 +706,28 @@ def collect(store, sources, cfg, verbose=False):
 # stage 2: score + judge
 # --------------------------------------------------------------------------- #
 
+def measured_lead(row, verdict):
+    """Offer one intact observation for review, preserving the editor's skip and score."""
+    if (verdict.get("score") != 6 or not (row.get("extra") or {}).get("author_article")
+            or re.search(r"funding|raises? \$|valuation|investment|vulnerabilit|cve-|scanner|benchmark|forecast|simulat",
+                         row["title"], re.I)):
+        return verdict
+    for quote in re.split(r"(?<=[.!?])\s+", " ".join((row.get("summary") or "").split())):
+        if (not 40 <= len(quote) <= 300 or not quote.endswith(".")
+                or re.search(r"https?://|would|could|forecast|simulat|hypothetical|benchmark", quote, re.I)):
+            continue
+        usage = (re.search(r"\b(?:agents?|subagents?|teams?|ensembles?)\b", quote, re.I)
+                 and re.search(r"\d[\d,]* (?:\w+ ){0,5}active\b", quote, re.I)
+                 and not re.fullmatch(r"(?:19|20)\d\d", "".join(re.findall(r"\d", quote)))
+                 and re.search(r"\b(?:hour|day|week)\b", quote, re.I)
+                 and re.search(r"\b(?:average|median)\b", quote, re.I))
+        plans = (re.search(r"\b(?:our|we)\b.*\b(?:roadmaps?|plans?|projects?)\b.*\btook\b", quote, re.I)
+                 and len(re.findall(r"\d+ (?:days?|weeks?|months?)\b", quote, re.I)) >= 2)
+        if usage or plans:
+            return dict(verdict, review_only=True, excerpts=[quote], angles=[], title_ru="", summary_ru="")
+    return verdict
+
+
 def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     """Score every pending item; send the shortlist to the LLM when enabled.
 
@@ -921,6 +943,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                     if store.kv_get("editor_limited_at"):
                         store.kv_set("editor_limited_at", "")
                         store.kv_set("limited_announcements", "[]")
+                    if verdict.get("verdict") == "skip" and index.get(row["source"], {}).get("author_article"):
+                        verdict = measured_lead(row, verdict)
                     set_verdict(store, row["nid"], verdict)
                     remember_ready(row, verdict)
                     turn = (turn + 1) % len(lanes)
@@ -969,6 +993,10 @@ def effective_score(row, store, cfg, stats=None, verdict=None, references=None):
     if verdict:
         from .preferences import rules, priority
         mode = priority(rules(store), row)
+        if render.original_only(verdict):
+            if mode == "less":
+                return 0
+            value += 1
         value += {"less":-3, "more":1, "urgent":2}.get(mode, 0)
         if cfg.get("learning"):
             learned = store.weights().get("rubric", {}).get(verdict.get("rubric"), (0, 0))[0]
@@ -1211,7 +1239,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         if (template or announcement or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True
         only_digest = digest_only(row, mode) or publisher_digest
-        if mode in ("less", "normal") or only_digest or age > 12:
+        if mode in ("less", "normal") or only_digest or age > 12 or render.original_only(verdict):
             breaking = False
         if evening and (mode == "less" or breaking or (verdict and verdict.get("verdict") != "send")):
             continue
@@ -1342,7 +1370,7 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
         keyboard = render.feedback_keyboard(row["nid"], item=row, verdict=verdict)
         try:
             tg.send_message(chat_id, text, keyboard=keyboard,
-                            silent=not breaking and not cfg.get("ordinary_sound"))
+                            silent=render.original_only(verdict) or (not breaking and not cfg.get("ordinary_sound")))
         except Exception as exc:
             store.kv_set("delivery_error", "nid=%s: %s" % (row["nid"], str(exc)[:250]))
             if verbose:

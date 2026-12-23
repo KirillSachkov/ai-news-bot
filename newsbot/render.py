@@ -209,13 +209,39 @@ def quantities(text, original=False):
     if original:
         text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
     text = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", text)
-    # A shared suffix applies to both ends of a range, e.g. 500–800k.
-    text = re.sub(r"\b(\d+)\s*[-–]\s*(\d+)\s*(?:k|тыс(?:яч)?)\b", r"\g<1>000–\g<2>000", text, flags=re.I)
-    return [n.replace(",", ".").replace(" ", "") for n in re.findall(r"\d+(?:[.,]\d+)?(?: *%)?", text)]
+    # Expand shared suffixes before parsing individual values.
+    number = r"\d+(?:[.,]\d+)?"
+    scale = r"(?:[kк]|тыс(?:яч[аи]?)?)\b"
+    text = re.sub(rf"({number})\s*[-–—]\s*({number})\s*({scale}|%)",
+                  r"\1\3–\2\3", text, flags=re.I)
+    values = []
+    for value, suffix in re.findall(rf"({number})(?:\s*({scale}|%))?", text, re.I):
+        value = value.replace(",", ".")
+        if suffix and suffix != "%":
+            whole, _, fraction = value.partition(".")
+            whole = (whole + fraction[:3].ljust(3, "0")).lstrip("0") or "0"
+            value = whole + ("." + fraction[3:] if fraction[3:] else "")
+        values.append(value + ("%" if suffix == "%" else ""))
+    return values
 
 
 def figures(text, original=False):
     return set(quantities(text, original))
+
+
+_PERIODS = (
+    (r"\bhours?\b", r"\b(?:час(?:а|ов|ы|у|е)?\b|ежечас)"),
+    (r"\bdays?\b", r"\b(?:день\b|дн(?:я|ей|и|ём|ях|ям|ями)\b|сут(?:ки|ок|ках)|ежеднев)"),
+    (r"\bweeks?\b", r"\b(?:недел|еженедел)"),
+    (r"\bmonths?\b", r"\b(?:месяц|ежемесяч)"),
+)
+
+
+def durations(text, language):
+    # Compare each duration with its own unit, including the end of a range.
+    mentions = [(m.start(), m.group(1), unit) for unit in _PERIODS
+                for m in re.finditer(r"(\d+)\s+" + unit[language], text, re.I)]
+    return [(number, unit) for _, number, unit in sorted(mentions)]
 
 
 def valid_lead(item, verdict):
@@ -224,21 +250,30 @@ def valid_lead(item, verdict):
         return False
     text = title + " " + summary
     if (len(summary) > 320 or " ".join(complete_sentences(summary)) != summary
-            or re.search(r"сверк|сверить|проверь|нужна проверка|\b(?:[a-z]+ ){3}[a-z]+\b|ensemble", text, re.I)):
+            or re.search(r"сверк|сверить|сверь|проверь|(?:нужн\w*|надо|требу\w*|необходимо)\s+"
+                         r"(?:\w+\s+){0,2}провер|провер\w*\s+(?:по |с )?(?:перво)?источник|"
+                         r"\b(?:[a-z]+ ){3}[a-z]+\b|ensemble", text, re.I)):
         return False
     source = " ".join(article_excerpts(item, verdict))
     if (re.search(r"\bensembles\b", source, re.I)
             and re.search(r"\d\s+(?:активных )?(?:ИИ-)?агент", text, re.I)):
         return False
 
-    def ordered_values(value, original=False):
-        percent = r"(\d+(?:[.,]\d+)?)\s*[-–]\s*(\d+(?:[.,]\d+)?)\s*%"
-        value = re.sub(percent, r"\1%–\2%", value)
-        return sorted(quantities(value, original), key=lambda n: "%" in n)
+    # Keep intervals intact. Percentages can be stated in the headline or
+    # conclusion, while all other quantities stay in order in the paragraph.
+    def observations(value, original=False):
+        numbers = quantities(value, original)
+        return ([n for n in numbers if not n.endswith("%")],
+                [n for n in numbers if n.endswith("%")])
 
-    # A percentage can move to the conclusion. Preserve the order of the
-    # remaining observations, including the endpoints of each interval.
-    if not source or ordered_values(source, original=True) != ordered_values(summary):
+    expected, rates = observations(source, original=True)
+    actual, body_rates = observations(summary)
+    _, title_rates = observations(title)
+    if not source or actual != expected or (body_rates or title_rates) != rates:
+        return False
+    if title_rates and title_rates != rates:
+        return False
+    if durations(source, 0) != durations(summary, 1):
         return False
     # Guard the distinctions that change the meaning of measured observations.
     units = (
@@ -248,10 +283,7 @@ def valid_lead(item, verdict):
         (r"\bactive teams\b", r"команд"),
         (r"\baverage\b", r"средн"),
         (r"\bmedian\b", r"медиан"),
-        (r"\bhours?\b", r"час(?:а|ов|ы|у|е)?\b|ежечас"),
-        (r"\bdays?\b", r"день|дн|сут"),
-        (r"\bweeks?\b", r"недел"),
-        (r"\bmonths?\b", r"месяц"),
+        *_PERIODS,
         (r"~|\b(?:about|roughly|approximately)\b", r"около|примерно|порядка|приблизительно"),
         (r"\bcompartment\b", r"част[ьи]|сегмент"),
         (r"\breviewers each\b", r"кажд|\bпо \d"),

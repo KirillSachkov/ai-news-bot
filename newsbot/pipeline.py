@@ -1019,10 +1019,12 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                         if (verdict and verdict.get("verdict") == "skip"
                                 and index.get(row["source"], {}).get("author_article")):
                             verdict = measured_lead(row, verdict)
+                        if render.pending_translation(verdict):
+                            # Start translation with its own attempt allowance. On
+                            # retries reuse the stored evidence and failure count.
+                            store.db.execute("DELETE FROM judge_failures WHERE nid=?", (row["nid"],))
+                            set_verdict(store, row["nid"], verdict)
                     if render.pending_translation(verdict):
-                        # Persist the assessment before spending another slot. A failed
-                        # translation resumes from the same evidence on the next pass.
-                        set_verdict(store, row["nid"], verdict)
                         remaining = judge_budget-(time.monotonic()-started)
                         if llm_used >= max_llm or remaining <= 0:
                             break

@@ -99,7 +99,30 @@ def publication_date(stamp):
     return to_iso(stamp), precision
 
 
-def parse_feed(payload):
+def article_context(text, limit=6000):
+    """Keep short pieces intact. For long pieces select evidence in source order."""
+    if len(text) <= limit:
+        return text
+    parts = list(dict.fromkeys(re.split(r"(?<=[.!?])\s+|\n+", text)))
+    def relevance(i):
+        line = parts[i]
+        return (10 * bool(re.search(r"between \d+ and \d+|in any given hour|human messages|"
+                                    r"roadmaps?|active subagents|per (?:day|hour)|doubling every", line, re.I))
+                + 6 * bool(re.search(r"\d,\d{3}|percentile|median|\d+[-–]\d+ months|\d+%", line, re.I))
+                + 6 * (i < 2) + 2 * bool(re.search(r"\d+(?:[.,-]\d+)?(?:%|x|\b)", line))
+                + len(set(re.findall(r"monitor|control|agent|test|result|measur|plan|roadmap|"
+                                     r"limitation|compared|month|week|evidence|instead", line.lower()))))
+    chosen = {}
+    remaining = limit
+    for i in sorted(range(len(parts)), key=relevance, reverse=True):
+        line = parts[i].strip()[:1000]
+        if line and len(line) < remaining:
+            chosen[i] = line
+            remaining -= len(line) + 1
+    return "\n".join(chosen[i] for i in sorted(chosen))
+
+
+def parse_feed(payload, author=False):
     """Parse RSS 2.0 or Atom into normalized items.
 
     Raises ValueError with a readable message when the body is not a feed.
@@ -171,7 +194,10 @@ def parse_feed(payload):
                      if local_name(child.tag).lower() == "description"), "")
             or ""
         )
-        if len(summary) > 600:
+        if author:
+            body = max((summary, strip_html(children.get("content")), strip_html(children.get("encoded"))), key=len)
+            summary = article_context(body)
+        elif len(summary) > 600:
             summary = summary[:597].rstrip() + "..."
 
         stamp = (
@@ -183,6 +209,10 @@ def parse_feed(payload):
         )
 
         published, precision = publication_date(stamp)
+        if author and summary:
+            precision.update(author_article=True, summary_truncated=len(body) > len(summary))
+            if published and re.search(r"(?:T| )00:00:00", stamp):
+                precision["date_precision"] = "day"
         uid = children.get("guid") or children.get("id") or url or title
         items.append({
             "uid": uid.strip(),
@@ -588,6 +618,11 @@ def collect_with_validators(source, etag=None, last_modified=None):
         with request_budget(8):
             return _read_feed(source["url"], source.get("limit"), etag, last_modified,
                               parser, timeout=8, retries=0)
+    if source.get("type") == "rss" and source.get("author_article"):
+        from .http import request_budget
+        with request_budget(8):
+            return _read_feed(source["url"], source.get("limit"), etag, last_modified,
+                              lambda data: parse_feed(data, author=True), timeout=8, retries=0)
     if source.get("type") == "rss":
         items, error, validators = rss(source["url"], source.get("limit"),
                                       etag=etag, last_modified=last_modified)

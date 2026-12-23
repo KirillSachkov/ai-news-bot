@@ -33,11 +33,12 @@ def message_parts(text, limit=3900):
     """Status/source lines have self-contained tags; split only between lines."""
     parts, lines, size = [], [], 0
     for line in text.splitlines():
-        if lines and size+len(line)+1 > limit:
+        units = len(line.encode("utf-16-le")) // 2
+        if lines and size + units + 1 > limit:
             parts.append("\n".join(lines))
             lines, size = [], 0
         lines.append(line)
-        size += len(line)+1
+        size += units + 1
     if lines:
         parts.append("\n".join(lines))
     return parts
@@ -117,9 +118,18 @@ def source_copy(item, uncertain):
     return title, ["«" + excerpt.rstrip(".") + "»."]
 
 
+def original_only(verdict):
+    return bool(verdict and verdict.get("review_only") and verdict.get("verdict") == "skip")
+
+
 def article_copy(item, verdict=None):
     """A reusable headline and paragraphs, or no news post until there is copy."""
     verdict = verdict if isinstance(verdict, dict) else {}
+    if original_only(verdict):
+        quotes = article_excerpts(item, verdict)
+        if not quotes or not (item.get("extra") or {}).get("author_article"):
+            return None
+        return "Нужна сверка с источником", ["«" + quotes[0] + "»"]
     summary = verdict.get("summary_ru")
     title = verdict.get("title_ru") or item.get("title")
     uncertain = uncertain_event(item) or bool(_TENTATIVE.search(item.get("summary") or ""))
@@ -149,10 +159,115 @@ def article_copy(item, verdict=None):
             or len(paragraphs) > 2 or any(len(p) > 700 or p.strip('«». ').casefold() == title.strip(". ").casefold()
                                          for p in paragraphs)):
         return None
+    if (item.get("extra") or {}).get("author_article"):
+        excerpts = article_excerpts(item, verdict)
+        if not supported(" ".join([title, *paragraphs]), excerpts):
+            return None
     return title, paragraphs
 
 
-def item_card(item, verdict=None, breaking=False):
+def intact_excerpt(source, quote):
+    # A literal substring can still cut off digits, a decimal part or a percent sign.
+    if quote not in source:
+        return False
+    partial = set()
+    for match in re.finditer(r"\d+(?:(?:[.,]\d+)|(?: \d{3}\b))*(?: ?%)?", source):
+        partial.update(range(match.start() + 1, match.end()))
+    return any(m.start() not in partial and m.end() not in partial
+               for m in re.finditer(re.escape(quote), source))
+
+
+def article_excerpts(item, verdict):
+    raw = verdict.get("excerpts")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 3:
+        return []
+    source = " ".join((item.get("summary") or "").split())
+    excerpts = []
+    for value in raw:
+        quote = " ".join(value.split()) if isinstance(value, str) else ""
+        if not 8 <= len(quote) <= 300 or not intact_excerpt(source, quote):
+            return []
+        excerpts.append(quote)
+    return excerpts
+
+
+ANGLE_TYPES = {"measurement":"Измерение", "opinion":"Мнение", "experience":"Опыт"}
+
+
+def figures(text, original=False):
+    # English thousands separators and Russian narrow spaces represent the same count.
+    if original:
+        text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    text = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", text)
+    return {n.replace(",", ".").replace(" ", "") for n in re.findall(r"\d+(?:[.,]\d+)?(?: *%)?", text)}
+
+
+_ATTEMPT = re.compile(r"\b(?:attempt(?:s|ed|ing)?|tried|trying) to\b", re.I)
+
+
+def supported(text, excerpts):
+    if not excerpts:
+        return False
+    if any(_ATTEMPT.search(q) for q in excerpts) and not re.search(r"\b(?:пытал|попыт|пробовал)", text, re.I):
+        return False
+    return figures(text) <= set().union(*(figures(q, original=True) for q in excerpts))
+
+
+def author_lead(item, verdict):
+    """Keep a lead for manual review when later claims fail the evidence checks."""
+    excerpts = article_excerpts(item, verdict)
+    summary = verdict["summary_ru"]
+    if not excerpts or supported(verdict["title_ru"] + " " + summary, excerpts):
+        return verdict
+    sentences = list(complete_sentences(summary))
+    if len(sentences) < 2 or not " ".join(summary.split()).startswith(sentences[0]):
+        return verdict
+    first = sentences[0]
+    if not figures(first) and len(sentences) > 2:
+        first += " " + sentences[1]
+    # Require the lead's figures together in one passage. Do not retain a
+    # secondary test or its claim when the qualification was lost in translation.
+    evidence = [q for q in excerpts if figures(first) and supported(first, [q])]
+    if not evidence:
+        return verdict
+    return dict(verdict, title_ru="Нужна сверка с источником", summary_ru=first,
+                excerpts=evidence, angles=[], review_only=True)
+
+
+def article_angles(item, verdict):
+    if not (item.get("extra") or {}).get("author_article") or not isinstance(verdict, dict):
+        return []
+    raw = verdict.get("angles")
+    if not isinstance(raw, list):
+        return []
+    source = " ".join((item.get("summary") or "").split())
+    angles, seen = [], set()
+    used = figures(str(verdict.get("summary_ru")) + " " + str(verdict.get("title_ru")))
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        kind, text, evidence = (entry.get(k) for k in ("kind", "text", "evidence"))
+        if not all(isinstance(s, str) for s in (kind, text, evidence)):
+            continue
+        text, evidence = " ".join(text.split()), " ".join(evidence.split())
+        if (uncertain_event(item) and _CLAIM.search(text) and not _TENTATIVE.search(text)):
+            continue
+        if (kind not in ANGLE_TYPES or not 8 <= len(evidence) <= 180 or not intact_excerpt(source, evidence)
+                or len(text) > 280 or not russian_prose(text) or list(complete_sentences(text)) != [text]
+                or evidence in seen or text in seen or text in str(verdict.get("summary_ru"))):
+            continue
+        numbers = figures(text)
+        if (numbers and numbers <= used) or not supported(text, [evidence]):
+            continue
+        used.update(numbers)
+        seen.update((text, evidence))
+        angles.append((ANGLE_TYPES[kind], text, evidence))
+        if len(angles) == 2:
+            break
+    return angles
+
+
+def item_card(item, verdict=None, breaking=False, draft=False):
     copy = article_copy(item, verdict)
     link = source_link(item.get("url"))
     if not copy or not link:
@@ -163,19 +278,55 @@ def item_card(item, verdict=None, breaking=False):
             and urlsplit(item["url"]).hostname in ("openai.com", "www.openai.com")
             and events.identity(item).startswith(("release:gpt", "bundle:gpt"))):
         link += '\n<a href="https://developers.openai.com/api/docs/guides/latest-model">Гайд по актуальной модели GPT</a>'
-    return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), "Источник · " + link])
+    if (item.get("extra") or {}).get("author_article"):
+        link += " · " + esc((item.get("published") or "")[:10])
+    if draft:
+        if (verdict or {}).get("review_only"):
+            return ""
+        hook = None if (item.get("extra") or {}).get("author_article") else (verdict or {}).get("hook_ru")
+        if (isinstance(hook, str) and hook.endswith("?") and len(hook) <= 140 and russian_prose(hook)
+                and not _PRIVATE.search(hook) and not _CLAIM.search(hook) and not uncertain_event(item)
+                and not re.search(r"\d", hook)):
+            title = hook
+        return "\n\n".join([esc(title), *map(esc, paragraphs), link])
+    angles = [label + " · " + esc(text) for label, text, _ in article_angles(item, verdict)]
+    return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), *angles, "Источник · " + link])
 
 
 def save_button(nid, prefix=""):
     return {"text":prefix + "Напишу пост", "callback_data":"save|%s" % nid}
 
 
-def feedback_keyboard(nid, rated=False):
+def draft_button(nid):
+    return {"text":"Черновик", "callback_data":"draft|%d" % nid}
+
+
+def facts_card(item, verdict):
+    if not (item.get("extra") or {}).get("author_article") or not article_copy(item, verdict):
+        return ""
+    link = source_link(item.get("url"))
+    if not link:
+        return ""
+    lines = ["<b>Фрагменты первоисточника</b>", link + " · " + esc((item.get("published") or "")[:10])]
+    lines.extend("«" + esc(q) + "»" for q in article_excerpts(item, verdict))
+    for label, text, quote in article_angles(item, verdict):
+        lines.extend([label + " · " + esc(text), "«" + esc(quote) + "»"])
+    return "\n\n".join(lines)
+
+
+def article_buttons(item, verdict):
+    buttons = [] if (verdict or {}).get("review_only") else [draft_button(item["nid"])]
+    if (item.get("extra") or {}).get("author_article"):
+        buttons.append({"text":"Факты", "callback_data":"facts|%d" % item["nid"]})
+    return buttons
+
+
+def feedback_keyboard(nid, rated=False, item=None, verdict=None):
     votes = [
         {"text": label, "callback_data": "fb|%s|%s" % (code, nid)}
         for code, label in (("g", "👍 Полезно"), ("b", "👎 Мимо"), ("k", "Уже знал"))
     ]
-    return {"inline_keyboard": ([] if rated else [votes]) + [[save_button(nid)]]}
+    return {"inline_keyboard": ([] if rated else [votes]) + [[save_button(nid), *article_buttons(item or {"nid":nid}, verdict)]]}
 
 
 def remaining_keyboard(markup, nid):

@@ -1,6 +1,30 @@
 {
   "sources": [
     {
+      "name": "boris_cherny",
+      "type": "rss",
+      "group": "analysis",
+      "weight": 1.5,
+      "url": "https://borischerny.com/feed.xml",
+      "limit": 10,
+      "editorial_lane": "practical",
+      "freshness_hours": 48,
+      "tier": "fast",
+      "author_article": true
+    },
+    {
+      "name": "metr",
+      "type": "rss",
+      "group": "analysis",
+      "weight": 1.5,
+      "url": "https://metr.org/feed.xml",
+      "limit": 10,
+      "editorial_lane": "practical",
+      "freshness_hours": 48,
+      "tier": "fast",
+      "author_article": true
+    },
+    {
       "name": "deepseek_updates",
       "type": "listing",
       "group": "ai_lab",
@@ -316,7 +340,9 @@
       "url": "https://simonwillison.net/atom/everything/",
       "limit": 25,
       "editorial_lane": "practical",
-      "freshness_hours": 48
+      "freshness_hours": 48,
+      "tier": "fast",
+      "author_article": true
     },
     {
       "name": "interconnects",
@@ -709,7 +735,9 @@
       "limit": 10,
       "url": "https://lucumr.pocoo.org/feed.atom",
       "editorial_lane": "practical",
-      "freshness_hours": 48
+      "freshness_hours": 48,
+      "tier": "fast",
+      "author_article": true
     },
     {
       "name": "hamel_blog",
@@ -719,7 +747,9 @@
       "limit": 20,
       "url": "https://hamel.dev/index.xml",
       "editorial_lane": "practical",
-      "freshness_hours": 48
+      "freshness_hours": 48,
+      "tier": "fast",
+      "author_article": true
     },
     {
       "name": "matt_youtube",

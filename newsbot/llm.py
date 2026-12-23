@@ -18,6 +18,7 @@ with no API key the bot still works, using the heuristic score alone.
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import math
@@ -47,13 +48,15 @@ SYSTEM_PROMPT = """Ты — редактор личной ленты Кирил�
 {editorial}
 
 ## Шкала score — редакционный fit, 0–10
-9–10 — сюжет дня (фронтир-релиз, сделка на миллиарды, громкий прорыв или инцидент).
+9–10 — сюжет дня (фронтир-релиз, новый способ работы команды, громкий прорыв или инцидент).
 7–8 — уверенно в ленту: полезная находка с понятной выгодой, заметный релиз, история, которую будут пересказывать.
 5–6 — проходной: взяли бы только в пустой день (рядовой апдейт, нишевый инструмент, исследование без вау).
 3–4 — не формат (см. «Что каналы не берут»).
 0–2 — мимо: реклама, политика и война, старьё, мусор.
 
 ## Правила
+- Оцени новизну и интерес для поста. Приоритет у неожиданных проверяемых результатов о контроле агентов, сроках выполнения планов, живом видео и работе без целой команды агентов. Инвестиции сами по себе, судебная хроника, очередной ревьюер PR, статистика сканера и локальные уязвимости без массового эффекта обычно заслуживают skip.
+- Из авторской статьи выбери до двух разных ракурсов для поста помимо выжимки. У каждого укажи автора или команду, конкретный результат и границы применимости. measurement – измерение с условиями, experience – опыт команды, opinion – мнение или прогноз. Для исследований сохрани полный ряд сравнения, выборку, атрибуцию и единицы измерения. Уточни, равны ли объёмы работ. Возможность в тесте не доказывает реальный инцидент. В evidence скопируй точный короткий фрагмент исходного текста. Пропускай неподтверждённое. Для остальных материалов оставь angles пустым.
 - Оценивай конкретную возможность, приём или повод для обсуждения, полезный Кириллу.
 - Для авторского материала и небольшого проекта достаточно понятной задачи, способа применения и проверяемого результата. Массовый резонанс, известная компания и большое число звёзд не обязательны для score 7–8.
 - Дай приоритет официальному выпуску значимой модели и практическому гайду для разработчиков. Для релиза сохрани версию, условия доступа и конкретное изменение. Для гайда назови задачу, действие и способ проверки результата. Бери только сведения из публикации. Пропусти недостающие детали.
@@ -71,10 +74,21 @@ SYSTEM_PROMPT = """Ты — редактор личной ленты Кирил�
 {"score": <0-10>, "verdict": "send"|"skip",
  "rubric": "release|tool|breakthrough|viral|industry|safety|outage|hardware|career|other",
  "channel": "codecamp|data_secrets|both|none",
+ "angles": [{"kind":"measurement|experience|opinion","text":"<одно предложение по-русски>","evidence":"<8–180 символов>"}],
  "reason": "<одна фраза: почему зайдёт или почему не формат>",
  "event": "<ключ события по-английски, 3–8 слов: кто + что + объект, например deepseek releases v4.1 flash>",
  "title_ru": "<короткий фактический заголовок по-русски, желательно до 75 символов>",
+ "hook_ru": "<для send – короткий вопрос читателю о практическом следствии факта для начала авторского поста, без чисел и новых утверждений>",
  "summary_ru": "<готовый текст поста по-русски: 1–2 коротких абзаца, 2–4 законченных предложения при достаточных фактах, без повторения заголовка и ссылок>"}
+"""
+
+AUTHOR_BRIEF = """
+Сейчас оцениваешь первичный авторский материал в окне 48 часов. Ценность – самостоятельный факт внутри статьи.
+Личный рассказ участника разработки о том, как менялись сроки выполнения планов его команды, с конкретными сроками и последовательностью – отправляй с оценкой 8–9 даже без релиза, внешнего подтверждения и при философском заголовке. Передай весь ряд сроков и горизонт планирования, укажи автора и команду. Если сопоставимость объёма задач неизвестна, не выводи коэффициент роста производительности.
+Выбери одно наблюдение. В исследовании работы агентов приоритет у замеров реального использования. В title_ru назови, кто что измерил или рассказал. В summary_ru дай два-три коротких предложения простым русским языком, до 450 знаков. Укажи период, выборку, единицы и важную оговорку. Назови объект замера точно. Сумма по всем группам не характеризует отдельную группу. Не путай медиану со средним, активность за час с одновременной работой, интервал между сообщениями с непрерывной работой.
+Не смешивай наблюдение и эксперимент даже в разных абзацах. Если пишешь о реальном использовании, эксперимент допустим только в angles с именем модели, условиями теста и ограничением вывода. Если главный факт экспериментальный, прямо назови тест в заголовке. В angles до двух самостоятельных фактов, каждый целиком подтверждается своей цитатой. Пропусти повторы и догадки.
+Для send добавь в JSON обязательное поле "excerpts" – массив из 1–3 дословных непрерывных фрагментов описания по 8–300 символов на языке оригинала. Вместе они должны подтверждать все утверждения заголовка и текста, включая масштаб, ограничения и каждое число. Не склеивай части цитаты многоточием. Цифрами записывай только то, что в цитате дано цифрами, без пересчёта и сокращения тысяч. Сохраняй знак процента. Оценку атрибутируй автору в самой фразе. Поле hook_ru оставь пустым. Черновик начнётся с заголовка.
+Перед ответом оставь в title_ru и summary_ru только одну тему. Начни с одного самостоятельного предложения с главным результатом и его границами. Дальше только необходимые пояснения и оговорки. Срок выполнения плана и горизонт плана различай. Отказ от долгосрочных планов нельзя называть отказом от планирования даже в заголовке. Слово «пыталась» обязательно для attempted to, попытка не доказывает успех. Проверь каждую цифру в тексте и заголовке по excerpts. Если число записано словами в оригинале, сохрани запись словами. Удали неподтверждённое предложение целиком.
 """
 
 USER_TEMPLATE = """Сейчас UTC: {today}
@@ -92,7 +106,7 @@ USER_TEMPLATE = """Сейчас UTC: {today}
 SAME_STORY_PROMPT = """Ты проверяешь ленту новостей на повторы.
 Дана новость-кандидат и пронумерованный список новостей, уже отправленных читателю за последние дни.
 Повтор — это то же событие: тот же релиз, та же сделка, тот же инцидент, тот же проект — даже если заголовок другой, на другом языке или из другого издания. Реакции, мнения, мелкие подробности и пересказы того же события — тоже повтор.
-Не повтор: другое событие той же компании; продолжение с существенно новым фактом (слух стал официальным релизом, анонс стал доступным продуктом, расследование принесло новые крупные данные).
+Не повтор: разные исследования одной лаборатории (например, контроль и мотивация агентов); другое событие той же компании; продолжение с существенно новым фактом (слух стал официальным релизом, анонс стал доступным продуктом, расследование принесло новые крупные данные).
 Верни СТРОГО JSON: {"duplicate_of": <номер из списка или null>, "reason": "<коротко>"}"""
 
 SAME_STORY_TEMPLATE = """Кандидат:
@@ -115,6 +129,8 @@ def configured_editor(store, profile, cfg):
     if provider not in {"aitunnel", "deepseek"}:
         raise ValueError("LLM_PROVIDER must be aitunnel or deepseek")
     monthly_rub = cfg.get("editor_monthly_rub")
+    if os.getenv("EDITOR_MONTHLY_RUB"):
+        monthly_rub = int(os.environ["EDITOR_MONTHLY_RUB"])
     if provider == "deepseek":
         editor = DeepSeek(store=store, profile=profile)
         editor.monthly_rub = monthly_rub
@@ -123,11 +139,11 @@ def configured_editor(store, profile, cfg):
                       base_url=os.getenv("AITUNNEL_BASE_URL") or "https://api.aitunnel.ru/v1",
                       model=os.getenv("AITUNNEL_MODEL") or "deepseek-v4.1-flash", max_tokens=650)
     editor.provider = provider
-    editor.daily_calls = int(cfg.get("editor_daily_calls", 60))
+    editor.daily_calls = int(os.getenv("EDITOR_DAILY_CALLS") or cfg.get("editor_daily_calls", 60))
     editor.pacing_burst = max(1, int(cfg.get("editor_pacing_burst", 5)))
     editor.schedule_reserve = min(max(0, int(cfg.get("editor_schedule_reserve", 0))), max(0, editor.daily_calls - 1))
     editor.monthly_rub = monthly_rub
-    editor.monthly_tokens = int(cfg.get("editor_monthly_tokens", 4000000))
+    editor.monthly_tokens = int(os.getenv("EDITOR_MONTHLY_TOKENS") or cfg.get("editor_monthly_tokens", 4000000))
     editor._resolved = editor.model
     return editor
 
@@ -215,6 +231,20 @@ class DeepSeek:
                                    LEFT JOIN editor_holds h ON h.request=r.id""")
         self.store.db.commit()
 
+    def paced_calls(self, now, month, day):
+        """Estimate today's share using completed UTC days, keeping the hard limits independent."""
+        if self.monthly_rub is None or day == month:
+            return self.daily_calls
+        billed, held, average = self.store.db.execute("""
+            SELECT sum(billed), sum(held), avg(nullif(billed,0))
+              FROM editor_ledger WHERE day>=? AND day<?""", (month, day)).fetchone()
+        if not average:
+            return self.daily_calls
+        days_left = calendar.monthrange(now.year, now.month)[1] - now.day + 1
+        remaining = self.monthly_rub - billed - held / 1e6
+        target = math.ceil(remaining / days_left / average)
+        return min(self.daily_calls, max(self.schedule_reserve + 1, target))
+
     def reserve_request(self, messages, schedule_priority=False):
         # A UTF-8 byte per token bounds ordinary tokenization from above.
         # Keep the reservation for timeouts and crashes: billing is then unknown.
@@ -228,14 +258,14 @@ class DeepSeek:
         now = _now()
         day = now.date().isoformat()
         elapsed_minutes = now.hour * 60 + now.minute
-        available = min(self.daily_calls, self.pacing_burst + self.daily_calls * elapsed_minutes // 1440)
-        if schedule_priority:
-            available = min(self.daily_calls, available + self.schedule_reserve)
-        else:
-            available = min(available, self.daily_calls - self.schedule_reserve)
         month = day[:7] + "-01"
         with self.store.db:
             self.store.db.execute("BEGIN IMMEDIATE")
+            daily = self.paced_calls(now, month, day)
+            paced = self.pacing_burst + daily * elapsed_minutes // 1440
+            available = min(daily - self.schedule_reserve, paced)
+            if schedule_priority:
+                available += self.schedule_reserve
             if self.monthly_rub is not None:
                 balances = self.month_costs(month)
                 if balances["month_cost_rub"] + (balances["month_reserved_rub"] + hold / 1e6) > self.monthly_rub:
@@ -268,7 +298,7 @@ class DeepSeek:
         are hashed: a verdict formed under an older profile carries a different
         tag and the pipeline asks again instead of trusting it.
         """
-        blob = ("%s\n%s\n%s\n%s" % (self.provider, self.model, self.system_prompt(), self.base_url)).encode("utf-8")
+        blob = ("%s\n%s\n%s\n%s" % (self.provider, self.model, self.system_prompt() + AUTHOR_BRIEF, self.base_url)).encode("utf-8")
         return hashlib.sha1(blob).hexdigest()[:8]
 
     def cached(self, uid):
@@ -435,7 +465,7 @@ class DeepSeek:
         self.resolve_model()
         tag = self.profile_tag
         uid = "%s|%s" % (tag, item.get("uid") or item.get("url") or item.get("title"))
-        from .render import article_copy
+        from .render import article_copy, author_lead
         if use_cache:
             hit = self.cached(uid)
             if isinstance(hit, dict):
@@ -444,29 +474,45 @@ class DeepSeek:
                     hit["cached"] = True
                     return hit
 
+        extra = item.get("extra") or {}
+        published = item.get("published") or "n/a"
+        if extra.get("date_precision") == "day":
+            published = published[:10]
         prompt = USER_TEMPLATE.format(
             today=_now().isoformat(timespec="minutes"),
             source=item.get("source", ""), group=group or item.get("source_group", ""),
-            title=item.get("title", ""), published=item.get("published") or "n/a",
+            title=item.get("title", ""), published=published,
             discovered=(item.get("extra") or {}).get("freshness_at") or item.get("discovered") or "n/a",
             freshness_basis=(item.get("extra") or {}).get("freshness_basis") or "publication",
             growth=("+%s за %s ч" % ((item.get("extra") or {}).get("growth_delta"),
                                    (item.get("extra") or {}).get("growth_hours")))
                    if (item.get("extra") or {}).get("growth_delta") else "не измерен",
-            summary=(item.get("summary") or "")[:1200],
-            context_note=("Текст поста сокращён; не домысливай отсутствующие подробности."
+            summary=(item.get("summary") or "")[:6000 if extra.get("author_article") else 1200],
+            context_note=("Авторская статья. Фрагменты из ленты." if extra.get("author_article") else
+                          "Текст поста сокращён; не домысливай отсутствующие подробности."
                           if (item.get("extra") or {}).get("summary_truncated")
                           else "Доступное описание источника; полного материала может не быть."),
             url=item.get("url") or "",
         )
-        content, tokens_in, tokens_out = self._chat([
-            {"role": "system", "content": self.system_prompt()},
+        client = self
+        if extra.get("author_article"):
+            from copy import copy
+            client = copy(self)
+            client.max_tokens = max(1000, self.max_tokens)
+        brief = self.system_prompt()
+        if extra.get("author_article"):
+            brief += AUTHOR_BRIEF
+        content, tokens_in, tokens_out = client._chat([
+            {"role": "system", "content": brief},
             {"role": "user", "content": prompt},
         ], schedule_priority=item.get("_schedule_priority", False))
         verdict = _loads_loose(content)
         if not isinstance(verdict, dict):
             raise LLMError("model returned unparseable JSON: %r" % content[:160])
         verdict = normalize_verdict(verdict)
+        verdict.pop("review_only", None)
+        if extra.get("author_article") and verdict["verdict"] == "send":
+            verdict = author_lead(item, verdict)
         if verdict["verdict"] == "send" and not article_copy(item, verdict):
             raise LLMError("model returned incomplete publication copy")
         verdict["profile_tag"] = tag

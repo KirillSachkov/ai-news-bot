@@ -211,6 +211,7 @@ def recent_entry(row, verdict):
         "title": row.get("title") or "",
         "title_ru": str(verdict.get("title_ru") or ""),
         "identity": headlines.identity(row),
+        "article": bool((row.get("extra") or {}).get("author_article")),
         "event": event_tokens(verdict.get("event")),
         "entities": entity_tokens(row.get("title"), str(verdict.get("title_ru") or "")),
     }
@@ -270,6 +271,8 @@ def matches_recent(row, verdict, recent):
         if mine["identity"] and other.get("identity"):
             if mine["identity"] == other["identity"]:
                 return other
+            continue
+        if mine["article"] and other.get("article"):
             continue
         if _names_nothing_new(mine_event, other["event"] - _EVENT_VERBS):
             return other
@@ -350,7 +353,8 @@ def delivery_candidates(store, cfg):
         ranked_ids = {row["nid"] for row in ranked}
         ranked.extend(row for row in fresh_candidates(store, limit)
                       if row["nid"] not in ranked_ids and
-                      (scoring.model_schedule_report(row) or headlines.launch_report(row) or (row.get("extra") or {}).get("announcement")))
+                      (scoring.model_schedule_report(row) or headlines.launch_report(row) or (row.get("extra") or {}).get("announcement")
+                       or (row.get("extra") or {}).get("author_article")))
     return ranked
 
 
@@ -491,6 +495,8 @@ def too_old_to_send(item, cfg):
     """
     # Discovery and measured interest affect browsing, never the publication deadline.
     limit = min(12, float(cfg.get("max_age_hours", 6)), freshness_limit(item, cfg))
+    if (item.get("extra") or {}).get("author_article"):
+        limit = min(48, freshness_limit(item, cfg))
     earliest = -float(cfg.get("future_tolerance_minutes", 15)) / 60
     published = item_age_hours(item)
     if published is None or not earliest <= published <= limit:
@@ -547,6 +553,25 @@ def enrich_model_tips(store, items, source):
                 item["summary"] = "Hugging Face README: " + feeds.strip_html(text)[:1100]
 
 
+def enrich_article_tip(store, items, source, cfg):
+    """Bound extra network work to one promising external link per HN New poll."""
+    if source.get("type") != "hn_new":
+        return
+    from .publication import article
+    tips = [r for r in items if not r.get("summary") and not too_old_to_send(r, cfg)
+            and r["url"].startswith("https://") and not r["url"].startswith("https://news.ycombinator.com/")
+            and not r["title"].lower().startswith("show hn:") and not restricted(r, cfg)
+            and not store.exists(r["uid"]) and not store.exists_url(r["url"])]
+    if not tips:
+        return
+    score, _, tip = max((scoring.score_item(r, source, {}, cfg=cfg)[0], i, r) for i, r in enumerate(tips))
+    if score < float(cfg.get("llm_fast_floor", 5)):
+        return
+    stamp, text = article(http.publisher_html(tip["url"]), tip["url"])
+    if stamp and text and not too_old_to_send(dict(tip, original_published=stamp), cfg):
+        tip["summary"] = feeds.article_context(text, 1200)
+
+
 def collect(store, sources, cfg, verbose=False):
     """Fetch every enabled source and store new items. Returns stats."""
     stats = {"sources": 0, "ok": 0, "failed": 0, "fetched": 0, "new": 0,
@@ -569,6 +594,7 @@ def collect(store, sources, cfg, verbose=False):
                     source, etag=state.get("etag"), last_modified=state.get("last_modified"))
                 if not error:
                     enrich_model_tips(store, items, source)
+                    enrich_article_tip(store, items, source, cfg)
         except Exception as exc:
             items, error, validators = [], "%s: %s" % (type(exc).__name__, exc), {}
         if source.get("type") == "pricing" and not error:
@@ -632,7 +658,7 @@ def collect(store, sources, cfg, verbose=False):
                 item["extra"] = dict(item.get("extra") or {}, announcement=announcement)
             primary = bool(announcement and source.get("role") != REFERENCE_ROLE and confirmed(item, source, cfg))
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
-                if source.get("type") in ("rss", "listing") and (source.get("official") or scoring.model_schedule_report(item) or
+                if source.get("type") in ("rss", "listing") and (source.get("official") or source.get("author_article") or scoring.model_schedule_report(item) or
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
                     store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)),
@@ -654,6 +680,7 @@ def collect(store, sources, cfg, verbose=False):
                     store.assign_story(
                         nid, item.get("title"), item.get("summary"),
                         name, source.get("group"),
+                        author_url=item.get("url") if (item.get("extra") or {}).get("author_article") else None,
                         window_minutes=int(cfg.get("corroboration_window_minutes", 360)))
                 except Exception as exc:
                     if verbose:
@@ -678,6 +705,34 @@ def collect(store, sources, cfg, verbose=False):
 # --------------------------------------------------------------------------- #
 # stage 2: score + judge
 # --------------------------------------------------------------------------- #
+
+def measured_lead(row, verdict):
+    """Offer one intact observation for review, preserving the editor's skip and score."""
+    noise = re.compile(r"funding|raises? \$|valuation|investment|vulnerabilit|cve-|scanner|benchmark|"
+                       r"forecast|simulat|hypothetical|predict|\bexpect|\b(?:will|would|could|might|may)\b|"
+                       r"next (?:year|month|week)", re.I)
+    if (verdict.get("score") != 6 or not (row.get("extra") or {}).get("author_article")
+            or noise.search(row["title"])):
+        return verdict
+    unit = r"(?:agents|subagents|teams|ensembles)"
+    duration = r"\d+(?:[-–]\d+)? (?:days?|weeks?|months?)\b"
+    for quote in re.split(r"(?<=[.!?])\s+", " ".join((row.get("summary") or "").split())):
+        if (not 40 <= len(quote) <= 300 or not quote.endswith(".")
+                or noise.search(quote) or re.search(r"https?://", quote, re.I)):
+            continue
+        usage = (re.search(r"\b(?:hour|day|week)\b", quote, re.I)
+                 and re.search(r"\b(?:average|median)\b", quote, re.I)
+                 and re.search(rf"\b\d[\d,]* active {unit} (?:worked|ran|were|processed)\b|"
+                               rf"\b\d[\d,]* {unit} (?:were|had been) active\b|"
+                               rf"\b{unit} (?:were|had been) active\b.{{0,100}}\d[\d,]* of which "
+                               r"(?:were|had been) active\b", quote, re.I))
+        plans = re.search(rf"\bour first (?:roadmap|plan|project) took {duration}.{{0,50}}"
+                          rf"\bthe (?:next|second|one after)(?: (?:roadmap|plan|project))? took {duration}",
+                          quote, re.I)
+        if usage or plans:
+            return dict(verdict, review_only=True, excerpts=[quote], angles=[], title_ru="", summary_ru="")
+    return verdict
+
 
 def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     """Score every pending item; send the shortlist to the LLM when enabled.
@@ -819,6 +874,13 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                  reverse=True)
     priority_waiting = bool(ordered)
     ids = {row["nid"] for row in ordered}
+    # One direct essay can take a normal assessment slot after protected news.
+    for row in eligible:
+        if ((row.get("extra") or {}).get("author_article") and row["nid"] not in ids
+                and row["score"] >= floor and priority(user_rules, row) not in ("less", "digest")):
+            ordered.append(row)
+            ids.add(row["nid"])
+            break
     while any(lanes):
         for lane in lanes[turn:] + lanes[:turn]:
             while lane and lane[0]["nid"] in ids:
@@ -887,6 +949,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                     if store.kv_get("editor_limited_at"):
                         store.kv_set("editor_limited_at", "")
                         store.kv_set("limited_announcements", "[]")
+                    if verdict.get("verdict") == "skip" and index.get(row["source"], {}).get("author_article"):
+                        verdict = measured_lead(row, verdict)
                     set_verdict(store, row["nid"], verdict)
                     remember_ready(row, verdict)
                     turn = (turn + 1) % len(lanes)
@@ -935,6 +999,10 @@ def effective_score(row, store, cfg, stats=None, verdict=None, references=None):
     if verdict:
         from .preferences import rules, priority
         mode = priority(rules(store), row)
+        if render.original_only(verdict):
+            if mode == "less":
+                return 0
+            value += 1
         value += {"less":-3, "more":1, "urgent":2}.get(mode, 0)
         if cfg.get("learning"):
             learned = store.weights().get("rubric", {}).get(verdict.get("rubric"), (0, 0))[0]
@@ -1177,7 +1245,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         if (template or announcement or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True
         only_digest = digest_only(row, mode) or publisher_digest
-        if mode == "less" or only_digest:
+        if mode in ("less", "normal") or only_digest or age > 12 or render.original_only(verdict):
             breaking = False
         if evening and (mode == "less" or breaking or (verdict and verdict.get("verdict") != "send")):
             continue
@@ -1198,7 +1266,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         for _, breaking, row, verdict in candidates:
             source = index.get(row["source"], {})
             row["_idea"] = bool(not breaking and verdict and verdict.get("verdict") == "send"
-                                and priority(user_rules, row) != "less"
+                                and priority(user_rules, row) not in ("less", "normal")
                                 and (source.get("editorial_lane") == "practical" or verdict.get("rubric") == "tool")
                                 and scoring.practical_idea(row))
         candidates.sort(key=lambda entry: entry[2]["_idea"], reverse=True)
@@ -1303,12 +1371,12 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
         verdict = get_verdict(store, row["nid"])
         row = prepare_delivery(store, row, verbose)
         text = render.item_card(row, verdict=verdict, breaking=breaking)
-        if not text or too_old_to_send(row, cfg):
+        if not text or too_old_to_send(row, cfg) or (breaking and item_age_hours(row) > 12):
             continue
-        keyboard = render.feedback_keyboard(row["nid"])
+        keyboard = render.feedback_keyboard(row["nid"], item=row, verdict=verdict)
         try:
             tg.send_message(chat_id, text, keyboard=keyboard,
-                            silent=not breaking and not cfg.get("ordinary_sound"))
+                            silent=render.original_only(verdict) or (not breaking and not cfg.get("ordinary_sound")))
         except Exception as exc:
             store.kv_set("delivery_error", "nid=%s: %s" % (row["nid"], str(exc)[:250]))
             if verbose:

@@ -1211,7 +1211,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         if (template or announcement or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True
         only_digest = digest_only(row, mode) or publisher_digest
-        if mode == "less" or only_digest or age > 12:
+        if mode in ("less", "normal") or only_digest or age > 12:
             breaking = False
         if evening and (mode == "less" or breaking or (verdict and verdict.get("verdict") != "send")):
             continue
@@ -1232,7 +1232,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         for _, breaking, row, verdict in candidates:
             source = index.get(row["source"], {})
             row["_idea"] = bool(not breaking and verdict and verdict.get("verdict") == "send"
-                                and priority(user_rules, row) != "less"
+                                and priority(user_rules, row) not in ("less", "normal")
                                 and (source.get("editorial_lane") == "practical" or verdict.get("rubric") == "tool")
                                 and scoring.practical_idea(row))
         candidates.sort(key=lambda entry: entry[2]["_idea"], reverse=True)

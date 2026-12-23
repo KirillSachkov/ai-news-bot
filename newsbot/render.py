@@ -181,7 +181,7 @@ def article_angles(item, verdict):
     return angles
 
 
-def item_card(item, verdict=None, breaking=False):
+def item_card(item, verdict=None, breaking=False, draft=False):
     copy = article_copy(item, verdict)
     link = source_link(item.get("url"))
     if not copy or not link:
@@ -194,7 +194,7 @@ def item_card(item, verdict=None, breaking=False):
         link += '\n<a href="https://developers.openai.com/api/docs/guides/latest-model">Гайд по актуальной модели GPT</a>'
     if (item.get("extra") or {}).get("author_article"):
         link += " · " + esc((item.get("published") or "")[:10])
-    angles = [label + " · " + esc(text) for label, text, _ in article_angles(item, verdict)]
+    angles = [] if draft else [label + " · " + esc(text) for label, text, _ in article_angles(item, verdict)]
     return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), *angles, "Источник · " + link])
 
 
@@ -202,12 +202,16 @@ def save_button(nid, prefix=""):
     return {"text":prefix + "Напишу пост", "callback_data":"save|%s" % nid}
 
 
+def draft_button(nid):
+    return {"text":"Черновик", "callback_data":"draft|%d" % nid}
+
+
 def feedback_keyboard(nid, rated=False):
     votes = [
         {"text": label, "callback_data": "fb|%s|%s" % (code, nid)}
         for code, label in (("g", "👍 Полезно"), ("b", "👎 Мимо"), ("k", "Уже знал"))
     ]
-    return {"inline_keyboard": ([] if rated else [votes]) + [[save_button(nid)]]}
+    return {"inline_keyboard": ([] if rated else [votes]) + [[save_button(nid), draft_button(nid)]]}
 
 
 def remaining_keyboard(markup, nid):

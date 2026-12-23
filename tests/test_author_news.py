@@ -122,3 +122,32 @@ class Authors(StoreCase):
             self.assertEqual((editor.daily_calls, editor.monthly_tokens), (42, 12345))
             with self.assertRaises(LLMError):
                 editor.reserve_request([])
+
+    def test_owner_gets_a_clean_draft_and_can_explain_a_miss(self):
+        nid = self.add("Claude", verdict=judged(8))
+        self.send(nid)
+        self.runner.handle_message({"chat":{"id":1}, "text":"/last"})
+        markup = self.tg.messages[-1][2]["keyboard"]
+        draft = next(b for row in markup["inline_keyboard"] for b in row if "Черновик" in b["text"])
+        def tap(value, owner=1):
+            self.runner.handle_callback({"data":value, "id":"a", "message":{
+                "message_id":44, "chat":{"id":owner}, "reply_markup":markup}})
+        tap(draft["callback_data"], 2)
+        self.assertEqual(len(self.tg.messages), 1)
+        tap(draft["callback_data"])
+        self.assertEqual(len(self.tg.messages), 2)
+        self.assertTrue(self.tg.messages[-1][2]["silent"])
+        self.assertIn("Разработчики", self.tg.messages[-1][1])
+        tap("fb|b|%d" % nid)
+        self.assertIn("Мало фактов", str(self.tg.edits[-1]))
+        tap("why|v|%d" % nid)
+        self.assertEqual(self.store.item(nid)["feedback"], "vague")
+
+    def test_quiet_and_normal_rules_override_urgent_rank(self):
+        nid = self.add("Claude agents", verdict=judged(10))
+        self.runner.handle_message({"chat":{"id":1}, "text":"Агенты тихо"})
+        self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG))
+        self.assertTrue(pipeline.select_due(self.store, SOURCES, CFG, digest=True))
+        self.runner.handle_message({"chat":{"id":1}, "text":"Агенты обычно"})
+        selected, = pipeline.select_due(self.store, SOURCES, CFG)
+        self.assertEqual((selected[2]["nid"], selected[1]), (nid, False))

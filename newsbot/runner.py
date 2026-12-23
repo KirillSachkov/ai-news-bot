@@ -31,6 +31,7 @@ from .store import Store, utc_now
 HELP = (
     "Новости приходят автоматически. Оцени их кнопками или сохрани через «Напишу пост»."
     "\nКейсы приходят с идеями для постов. Вечером собираю пропущенные сюжеты в одно сообщение."
+    "\n«Черновик» выдаёт текст в этом чате. Перешли пропуск со ссылкой для сверки."
     "\n/feed – все новости и фильтр «Мои темы»"
     "\n/ideas – архив практических идей · /saved – для постов"
     "\n/digest – подборка · /last – история"
@@ -40,7 +41,8 @@ HELP = (
 )
 MENU = [[("Лента", "/feed"), ("Идеи", "/ideas"), ("Для постов", "/saved")],
         [("Настройки", "/settings"), ("Мои интересы", "/profile")]]
-LIMITS = {"ordinary_sound": ("Звук обычных новостей", 0, 1),
+LIMITS = {"learning": ("Обучение по оценкам", 0, 1),
+          "ordinary_sound": ("Звук обычных новостей", 0, 1),
           "max_per_day": ("Обычные", 0, 30), "breaking_max_per_day": ("Срочные", 0, 10),
           "digest_items": ("Подборка", 1, 10), "digest_hour_msk": ("Час МСК", 0, 23)}
 
@@ -221,6 +223,8 @@ class Runner:
                 self.store.finish_digest(False, discard="stale")
                 continue
             kind = json.loads(self.store.kv_get("digest_inflight")).get("kind", "digest")
+            if preferences.priority(preferences.rules(self.store), row) == "digest":
+                silent = True
             if kind == "news" and not self.cfg.get("ordinary_sound"):
                 silent = True
             row = pipeline.prepare_delivery(self.store, row, self.verbose)
@@ -278,7 +282,7 @@ class Runner:
             line = "<b>" + number + render.esc(title) + "</b>"
             if detail:
                 line += "\n" + render.esc(detail)
-            button = [render.save_button(row["nid"], number)]
+            button = [render.save_button(row["nid"], number), render.draft_button(row["nid"])]
             if len(link) > 400:
                 button.append({"text":"Источник", "url":row["url"]})
             else:
@@ -481,12 +485,19 @@ class Runner:
                     self.cfg.update(saved)
                     self._next_evening = 0
             lines = ["Доставка приостановлена" if self.is_paused() else "Доставка включена",
-                     "Лимиты за 24 часа и размер подборки. /settings параметр число"]
+                     "Срочно – со звуком до 12 ч. Обычно – по интервалу. Тихо – вечером и в /feed.",
+                     "Напиши «Лимиты сразу», «Агенты обычно» или «Инвестиции тихо». Правила в /profile.",
+                     "Лимиты за 24 часа. Ноль отключает рассылку соответствующего типа."]
             rows = [[("Возобновить", "/resume")] if self.is_paused() else
                     [("Пауза", "/pause"), ("Тишина 2 ч", "/mute 2"), ("8 ч", "/mute 8")]]
             for key, (label, low, high) in limits.items():
                 current = self.cfg.get(key, low)
-                lines.append("%s · %s = %s (%s–%s)" % (label, key, current, low, high))
+                if key == "learning":
+                    current = int(self.cfg.get(key, True))
+                    rows.append([("Отключить обучение" if current else "Включить обучение",
+                                  "/settings learning %d" % (1-current))])
+                    continue
+                lines.append("%s · %s" % (label, current if high > 1 else "да" if current else "нет"))
                 if key == "ordinary_sound":
                     toggle = "Выключить звук" if current else "Включить звук"
                     rows.append([(toggle + " обычных новостей", "/settings ordinary_sound %d" % (1-current))])
@@ -559,6 +570,21 @@ class Runner:
         if data in commands or re.fullmatch(r"/settings [a-z_]+ [0-9]{1,2}", data):
             self.tg.answer_callback(callback_id, "")
             self.handle_message({"chat":{"id":chat_id}, "text":data})
+            return
+        draft = re.fullmatch(r"draft[|]([1-9][0-9]{0,17})", data)
+        if draft:
+            nid = int(draft.group(1))
+            row = self.store.item(nid)
+            pipeline.ensure_verdict_table(self.store)
+            verdict = pipeline.get_verdict(self.store, nid)
+            if (not row or not reader.visible(row, self.cfg, reader.blocked_sources(self.sources, self.cfg))
+                    or (row["status"] != "sent" and (verdict or {}).get("verdict") != "send")):
+                self.tg.answer_callback(callback_id, "Нет готового текста")
+                return
+            post = render.item_card(row, verdict, draft=True)
+            self.tg.answer_callback(callback_id, "Черновик только для тебя" if post else "Нет готового текста")
+            if post:
+                self.tg.send_message(chat_id, post, silent=True)
             return
         if re.fullmatch(r"remove[|][1-9][0-9]{0,17}", data):
             self.store.remove_bookmark(int(data.split("|")[1]))
@@ -634,8 +660,13 @@ class Runner:
 
         if message_id:
             try:
-                self.tg.edit_keyboard(chat_id, message_id,
-                                      render.remaining_keyboard(message.get("reply_markup"), nid))
+                keyboard = render.remaining_keyboard(message.get("reply_markup"), nid)
+                if verdict == "bad" and any(b.get("callback_data") == "draft|%s" % nid
+                                            for line in keyboard["inline_keyboard"] for b in line):
+                    for choices in ((("t","Не моя тема"), ("v","Мало фактов")), (("a","Реклама"), ("r","Повтор"))):
+                        keyboard["inline_keyboard"].append([
+                            {"text":label, "callback_data":"why|%s|%s" % (code,nid)} for code,label in choices])
+                self.tg.edit_keyboard(chat_id, message_id, keyboard)
             except Exception:
                 pass
         self.log("feedback nid=%s verdict=%s source=%s" % (nid, verdict, row["source"]))

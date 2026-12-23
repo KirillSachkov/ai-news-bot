@@ -743,7 +743,7 @@ def collect(store, sources, cfg, verbose=False):
 # stage 2: score + judge
 # --------------------------------------------------------------------------- #
 
-def activity_count(quote):
+def match_activity_count(quote):
     unit = r"(?:agents|subagents|teams|ensembles)"
     return (re.search(r"\b(?:hour|day|week)\b", quote, re.I)
             and re.search(r"\b(?:average|median)\b", quote, re.I)
@@ -758,11 +758,14 @@ def measured_activity(row, verdict):
     if not render.original_only(verdict) or verdict.get("score") != 6:
         return None
     quotes = render.article_excerpts(row, verdict)
-    match = len(quotes) == 1 and activity_count(quotes[0])
+    match = len(quotes) == 1 and match_activity_count(quotes[0])
     if not match:
         return None
     count = next(n for n in match.groups() if n)
     if not re.fullmatch(r"[1-9]\d{3,8}|[1-9]\d{0,2}(?:,\d{3}){1,2}", count):
+        return None
+    # Ordinal dates such as November 13th are not competing quantities.
+    if re.findall(r"\b\d(?:[\d,]*\d)?\b", quotes[0]) != [count]:
         return None
     return int(count.replace(",", ""))
 
@@ -782,14 +785,20 @@ def distinct_activity(row, verdict, matched, recent):
         angles = [text for _, text, _ in render.article_angles(prior, sent)]
         evidence = render.article_excerpts(prior, sent) if entry["article"] else []
         text = " ".join([entry["title"], copy[0], *copy[1], *angles, *evidence]).lower()
-        if entry is matched and re.search(r"\d|\b(?:активн|activ|час|hour|день|сутки|недел|day|week)", text):
+        participants = re.search(r"команд|групп|ансамбл|агент|team|group|ensemble|agent", text)
+        period = re.search(r"\b(?:ежечас|ежеднев|еженедел|почас|hourly|daily|weekly)|"
+                           r"\b(?:в|за|кажд\w*|per|each|every|any given) (?:час|день|сутки|неделю|hour|day|week)\b|"
+                           r"/(?:ч|час|день|сутки|неделю|h|hr|hour|day|week)\b", text)
+        scale = re.search(r"тыс\b|тысяч|thousand|миллион|million|млн|\d\s*[kкmм]\b",
+                          re.sub(r"[$€£]\s*[\d.,]+\s*(?:млн|million|m|k)\b", "", text))
+        activity = re.search(r"\b(?:активн|activ)", text)
+        if entry is matched and (period or scale or activity
+                                 or re.search(r"\d|\b(?:час|hour|день|сутки|недел|day|week)", text)):
             return False
-        if (re.search(r"\b(?:в|за|каждый|per|each|every) (?:час|день|сутки|неделю|hour|day|week)\b", text)
-                and re.search(r"команд|групп|ансамбл|агент|team|group|ensemble|agent", text)):
+        if (participants and (period or scale or activity)) or (period and scale):
             return False
-        if re.search(r"тыс\b|тысяч|thousand|\d[kк]\b|\b(?:активн|activ)\w* (?:команд|групп|"
-                     r"ансамбл|агент|субагент|teams|groups|ensembles|agents|subagents)", text):
-            return False
+        if not (participants or period):
+            continue
         for number in re.findall(r"\d{1,3}(?:[\s,.]\d{3})+\b|\d{4,}", text):
             value = re.sub(r"\D", "", number)
             if len(value) > 9 or abs(int(value) - count) <= count * .2:
@@ -810,7 +819,7 @@ def measured_lead(row, verdict):
         if (not 40 <= len(quote) <= 300 or not quote.endswith(".")
                 or noise.search(quote) or re.search(r"https?://", quote, re.I)):
             continue
-        usage = activity_count(quote)
+        usage = match_activity_count(quote)
         plans = re.search(rf"\bour first (?:roadmap|plan|project) took {duration}.{{0,50}}"
                           rf"\bthe (?:next|second|one after)(?: (?:roadmap|plan|project))? took {duration}",
                           quote, re.I)

@@ -161,7 +161,7 @@ def page(store, sources, cfg, section, anchor=0, offset=0):
             pipeline.ensure_verdict_table(store)
             verdict = pipeline.get_verdict(store, row["nid"]) or {}
             if (row.get("status") == "sent" or verdict.get("verdict") == "send") and render.article_copy(row, verdict):
-                buttons[-1].extend(render.article_buttons(row))
+                buttons[-1].extend(render.article_buttons(row, verdict))
         if "id" in row:
             lines.append("Ракурс · " + angle(row))
     if not rows:

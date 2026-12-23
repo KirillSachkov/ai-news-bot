@@ -1339,7 +1339,7 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
         text = render.item_card(row, verdict=verdict, breaking=breaking)
         if not text or too_old_to_send(row, cfg) or (breaking and item_age_hours(row) > 12):
             continue
-        keyboard = render.feedback_keyboard(row["nid"], item=row)
+        keyboard = render.feedback_keyboard(row["nid"], item=row, verdict=verdict)
         try:
             tg.send_message(chat_id, text, keyboard=keyboard,
                             silent=not breaking and not cfg.get("ordinary_sound"))

@@ -226,7 +226,7 @@ class Runner:
             kind = json.loads(self.store.kv_get("digest_inflight")).get("kind", "digest")
             mode = preferences.priority(preferences.rules(self.store), row)
             if ((kind in ("breaking", "news", "idea") and mode == "digest")
-                    or (kind == "breaking" and mode in ("less", "normal"))):
+                    or (kind in ("breaking", "idea") and mode in ("less", "normal"))):
                 self.store.finish_digest(False, discard="pending")
                 continue
             if mode == "digest":
@@ -240,7 +240,8 @@ class Runner:
             if kind == "breaking" and pipeline.item_age_hours(row) > min(12, float(self.cfg.get("max_age_hours", 6))):
                 self.store.finish_digest(False, discard="pending")
                 continue
-            text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
+            verdict = pipeline.get_verdict(self.store, row["nid"])
+            text = render.item_card(row, verdict, breaking=kind == "breaking")
             if text and kind == "idea":
                 silent = True
                 text = "💡 <b>Идея для поста</b>\n\n" + text + "\n\n" + reader.angle(row)
@@ -249,7 +250,7 @@ class Runner:
                 continue
             try:
                 self.tg.send_message(self.chat_id, text,
-                    keyboard=render.feedback_keyboard(row["nid"], item=row), silent=silent)
+                    keyboard=render.feedback_keyboard(row["nid"], item=row, verdict=verdict), silent=silent)
             except InvalidCard as exc:
                 self.store.finish_digest(False, discard="rejected")
                 self.log("invalid digest card nid=%s: %s" % (row["nid"], exc))
@@ -275,7 +276,8 @@ class Runner:
         rows, buttons, titles = [], [], []
         for _, _, row in selected:
             row = pipeline.prepare_delivery(self.store, row, self.verbose)
-            copy = render.article_copy(row, pipeline.get_verdict(self.store, row["nid"]))
+            verdict = pipeline.get_verdict(self.store, row["nid"])
+            copy = render.article_copy(row, verdict)
             link = render.source_link(row["url"])
             if not copy or not link or pipeline.too_old_to_send(row, self.cfg):
                 continue
@@ -288,7 +290,7 @@ class Runner:
             line = "<b>" + number + render.esc(title) + "</b>"
             if detail:
                 line += "\n" + render.esc(detail)
-            button = [render.save_button(row["nid"], number), *render.article_buttons(row)]
+            button = [render.save_button(row["nid"], number), *render.article_buttons(row, verdict)]
             if len(link) > 400:
                 button.append({"text":"Источник", "url":row["url"]})
             else:
@@ -554,13 +556,16 @@ class Runner:
                 self.tg.send_message(chat_id, part)
         elif command == "/last":
             rows = self.store.recent_sent(10)
-            articles = [(row, render.item_card(row, pipeline.get_verdict(self.store, row["nid"])))
-                        for row in rows]
-            if not any(text for _, text in articles):
+            articles = []
+            for row in rows:
+                verdict = pipeline.get_verdict(self.store, row["nid"])
+                articles.append((row, verdict, render.item_card(row, verdict)))
+            if not any(text for _, _, text in articles):
                 self.tg.send_message(chat_id, "Пока нет готовых постов в истории.")
-            for row, article in articles:
+            for row, verdict, article in articles:
                 if article:
-                    keyboard = render.feedback_keyboard(row["nid"], item=row, rated=bool(row.get("feedback")))
+                    keyboard = render.feedback_keyboard(row["nid"], item=row, verdict=verdict,
+                                                        rated=bool(row.get("feedback")))
                     self.tg.send_message(chat_id, article, keyboard=keyboard)
         elif command == "/digest":
             if self._digest_busy:
@@ -710,7 +715,7 @@ class Runner:
         if message_id:
             try:
                 keyboard = render.remaining_keyboard(message.get("reply_markup"), nid)
-                if verdict == "bad" and any(b.get("callback_data") == "draft|%s" % nid
+                if verdict == "bad" and any(b.get("callback_data") in ("draft|%s" % nid, "facts|%s" % nid)
                                             for line in keyboard["inline_keyboard"] for b in line):
                     for choices in ((("t","Не моя тема"), ("v","Мало фактов")), (("a","Реклама"), ("r","Повтор"))):
                         keyboard["inline_keyboard"].append([

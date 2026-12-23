@@ -152,9 +152,20 @@ def article_copy(item, verdict=None):
         return None
     if (item.get("extra") or {}).get("author_article"):
         excerpts = article_excerpts(item, verdict)
-        if not excerpts or not figures(" ".join([title, *paragraphs])) <= figures(" ".join(excerpts), original=True):
+        if not supported(" ".join([title, *paragraphs]), excerpts):
             return None
     return title, paragraphs
+
+
+def intact_excerpt(source, quote):
+    # A literal substring can still cut off digits, a decimal part or a percent sign.
+    if quote not in source:
+        return False
+    partial = set()
+    for match in re.finditer(r"\d+(?:(?:[.,]\d+)|(?: \d{3}\b))*(?: ?%)?", source):
+        partial.update(range(match.start() + 1, match.end()))
+    return any(m.start() not in partial and m.end() not in partial
+               for m in re.finditer(re.escape(quote), source))
 
 
 def article_excerpts(item, verdict):
@@ -165,7 +176,7 @@ def article_excerpts(item, verdict):
     excerpts = []
     for value in raw:
         quote = " ".join(value.split()) if isinstance(value, str) else ""
-        if not 8 <= len(quote) <= 300 or quote not in source:
+        if not 8 <= len(quote) <= 300 or not intact_excerpt(source, quote):
             return []
         excerpts.append(quote)
     return excerpts
@@ -180,6 +191,38 @@ def figures(text, original=False):
         text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
     text = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", text)
     return {n.replace(",", ".").replace(" ", "") for n in re.findall(r"\d+(?:[.,]\d+)?(?: *%)?", text)}
+
+
+_ATTEMPT = re.compile(r"\b(?:attempt(?:s|ed|ing)?|tried|trying) to\b", re.I)
+
+
+def supported(text, excerpts):
+    if not excerpts:
+        return False
+    if any(_ATTEMPT.search(q) for q in excerpts) and not re.search(r"\b(?:пытал|попыт|пробовал)", text, re.I):
+        return False
+    return figures(text) <= set().union(*(figures(q, original=True) for q in excerpts))
+
+
+def author_lead(item, verdict):
+    """Keep a lead for manual review when later claims fail the evidence checks."""
+    excerpts = article_excerpts(item, verdict)
+    summary = verdict["summary_ru"]
+    if not excerpts or supported(verdict["title_ru"] + " " + summary, excerpts):
+        return verdict
+    sentences = list(complete_sentences(summary))
+    if len(sentences) < 2 or not " ".join(summary.split()).startswith(sentences[0]):
+        return verdict
+    first = sentences[0]
+    if not figures(first) and len(sentences) > 2:
+        first += " " + sentences[1]
+    # Require the lead's figures together in one passage. Do not retain a
+    # secondary test or its claim when the qualification was lost in translation.
+    evidence = [q for q in excerpts if figures(first) and supported(first, [q])]
+    if not evidence:
+        return verdict
+    return dict(verdict, title_ru="Нужна сверка с источником", summary_ru=first,
+                excerpts=evidence, angles=[], review_only=True)
 
 
 def article_angles(item, verdict):
@@ -200,12 +243,12 @@ def article_angles(item, verdict):
         text, evidence = " ".join(text.split()), " ".join(evidence.split())
         if (uncertain_event(item) and _CLAIM.search(text) and not _TENTATIVE.search(text)):
             continue
-        if (kind not in ANGLE_TYPES or not 8 <= len(evidence) <= 180 or evidence not in source
+        if (kind not in ANGLE_TYPES or not 8 <= len(evidence) <= 180 or not intact_excerpt(source, evidence)
                 or len(text) > 280 or not russian_prose(text) or list(complete_sentences(text)) != [text]
                 or evidence in seen or text in seen or text in str(verdict.get("summary_ru"))):
             continue
         numbers = figures(text)
-        if numbers and (numbers <= used or not numbers <= figures(evidence, original=True)):
+        if (numbers and numbers <= used) or not supported(text, [evidence]):
             continue
         used.update(numbers)
         seen.update((text, evidence))
@@ -229,6 +272,8 @@ def item_card(item, verdict=None, breaking=False, draft=False):
     if (item.get("extra") or {}).get("author_article"):
         link += " · " + esc((item.get("published") or "")[:10])
     if draft:
+        if (verdict or {}).get("review_only"):
+            return ""
         hook = None if (item.get("extra") or {}).get("author_article") else (verdict or {}).get("hook_ru")
         if (isinstance(hook, str) and hook.endswith("?") and len(hook) <= 140 and russian_prose(hook)
                 and not _PRIVATE.search(hook) and not _CLAIM.search(hook) and not uncertain_event(item)
@@ -260,19 +305,19 @@ def facts_card(item, verdict):
     return "\n\n".join(lines)
 
 
-def article_buttons(item):
-    buttons = [draft_button(item["nid"])]
+def article_buttons(item, verdict):
+    buttons = [] if (verdict or {}).get("review_only") else [draft_button(item["nid"])]
     if (item.get("extra") or {}).get("author_article"):
         buttons.append({"text":"Факты", "callback_data":"facts|%d" % item["nid"]})
     return buttons
 
 
-def feedback_keyboard(nid, rated=False, item=None):
+def feedback_keyboard(nid, rated=False, item=None, verdict=None):
     votes = [
         {"text": label, "callback_data": "fb|%s|%s" % (code, nid)}
         for code, label in (("g", "👍 Полезно"), ("b", "👎 Мимо"), ("k", "Уже знал"))
     ]
-    return {"inline_keyboard": ([] if rated else [votes]) + [[save_button(nid), *article_buttons(item or {"nid":nid})]]}
+    return {"inline_keyboard": ([] if rated else [votes]) + [[save_button(nid), *article_buttons(item or {"nid":nid}, verdict)]]}
 
 
 def remaining_keyboard(markup, nid):

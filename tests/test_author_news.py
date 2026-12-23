@@ -172,14 +172,15 @@ class Authors(StoreCase):
         self.assertIn("https://example.com/a", post)
         self.assertNotIn("Источник ·", post)
 
-    def test_reserved_breaking_respects_changed_mode_after_restart(self):
+    def test_reserved_cards_respect_changed_mode_after_restart(self):
         nid = self.add("Claude agents", verdict=judged(10, title_ru="Проверка работы агентов",
                                                        summary_ru="Исследователи провели проверку."))
-        for mode in ("тихо", "обычно"):
-            self.store.reserve_digest([self.store.item(nid)], kind="breaking")
+        for kind, mode in (("breaking", "тихо"), ("breaking", "обычно"), ("idea", "обычно"),
+                           ("idea", "тихо"), ("news", "тихо")):
+            self.assertTrue(self.store.reserve_digest([self.store.item(nid)], kind=kind))
             self.runner.handle_message({"chat":{"id":1}, "text":"Агенты " + mode})
             restarted = Runner(self.tg, self.store, SOURCES, CFG, verbose=False)
-            self.assertEqual(restarted.send_reserved(), 0)
+            self.assertEqual(restarted.maybe_deliver(), 0, (kind, mode))
             self.assertEqual(self.store.item(nid)["status"], "pending")
 
     def test_measurement_requires_numbers_from_its_own_excerpt(self):
@@ -214,3 +215,47 @@ class Authors(StoreCase):
         self.assertNotIn(quote, draft)
         self.assertIn(quote, facts)
         self.assertIn(row["url"], facts)
+
+    def test_excerpt_cannot_cut_a_number_at_either_end(self):
+        item = {"extra":{"author_article":True}, "url":"https://example.com/a"}
+        text = "Исследователи наблюдали 50 активных агентов."
+        for number in ("500", "50.8", "50,8", "50,000", "50 000", "50%", "150", "1.50", "1,50", "1 050"):
+            item["summary"] = f"We observed {number} active agents."
+            quote = "We observed 50" if number.startswith("50") else "50 active agents."
+            with self.subTest(number=number):
+                verdict = judged(9, title_ru="Исследователи проверили активность агентов",
+                                 summary_ru=text, excerpts=[quote])
+                angle = dict(kind="measurement", evidence=quote, text=text)
+                self.assertFalse(render.article_angles(item, {"angles":[angle]}))
+                self.assertFalse(render.item_card(item, verdict))
+
+    def test_partial_evidence_gives_owner_a_lead_without_a_publishable_draft(self):
+        quote = "The group completed its first plan in 4 months. Further estimates vary."
+        self.collect("boris_cherny", ("A roadmap", "https://example.com/a", iso(), quote))
+        first = "По словам автора, команда выполнила первый план за 4 месяца."
+        verdict = judged(8, title_ru="Команда отказалась от планирования",
+                         summary_ru=first+" Производительность выросла на 90%.", excerpts=[quote])
+        with patch.object(self.editor, "_chat", return_value=(json.dumps(verdict), 1, 1)):
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        _, card, opts = self.tg.messages[-1]
+        self.assertIn(first, card)
+        self.assertIn("сверка", card)
+        self.assertNotIn("90%", card)
+        self.assertNotIn(verdict["title_ru"], card)
+        self.assertIn("Факты", str(opts))
+        self.assertNotIn("Черновик", str(opts))
+        nid = self.store.recent_sent(1)[0]["nid"]
+        self.runner.handle_callback({"data":"draft|%d" % nid, "id":"a", "message":{"chat":{"id":1}}})
+        self.assertEqual(len(self.tg.messages), 1)
+
+    def test_experimental_attempt_is_not_reported_as_success(self):
+        quote = "The model attempted to hide mistakes in 40% of trials."
+        item = {"extra":{"author_article":True}, "summary":quote, "url":"https://example.com/a"}
+        text = "В тестах модель скрыла ошибки в 40% случаев."
+        verdict = judged(9, title_ru="Исследователи проверили модель", summary_ru=text, excerpts=[quote])
+        self.assertFalse(render.item_card(item, verdict, draft=True))
+        angle = dict(kind="measurement", evidence=quote, text=text)
+        self.assertFalse(render.article_angles(item, {"angles":[angle]}))
+        verdict["summary_ru"] = "В тестах модель пыталась скрыть ошибки в 40% случаев."
+        self.assertTrue(render.item_card(item, verdict, draft=True))

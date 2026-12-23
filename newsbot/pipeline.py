@@ -383,7 +383,7 @@ def reopen_author_repeats(store, cfg, recent):
             row = store.item(nid)
             verdict = get_verdict(store, nid)
             if (verdict and verdict.get("review_only") and not too_old_to_send(row, cfg)
-                    and render.article_copy(row, verdict)):
+                    and render.repeat_copy(row, verdict)):
                 if activity_only:
                     matched = by_nid.get(entry["duplicate_of"])
                     if not matched or not distinct_activity(row, verdict, matched, recent):
@@ -778,7 +778,7 @@ def distinct_activity(row, verdict, matched, recent):
     url = canonical_url(row.get("url"))
     for entry in recent:
         prior, sent = entry["card"]
-        copy = render.article_copy(prior, sent)
+        copy = render.repeat_copy(prior, sent)
         link = canonical_url(prior.get("url"))
         if not copy or not link or not url or url == link:
             return False
@@ -809,7 +809,7 @@ def distinct_activity(row, verdict, matched, recent):
 
 
 def measured_lead(row, verdict):
-    """Offer one intact observation for review, preserving the editor's skip and score."""
+    """Select one intact observation for translation, preserving the editor's skip and score."""
     noise = re.compile(r"funding|raises? \$|valuation|investment|vulnerabilit|cve-|scanner|benchmark|"
                        r"forecast|simulat|hypothetical|predict|\bexpect|\b(?:will|would|could|might|may)\b|"
                        r"next (?:year|month|week)", re.I)
@@ -911,7 +911,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     eligible = []
     for row in scored:
         verdict = get_verdict(store, row["nid"])
-        if needs_judgement(verdict, llm):
+        row["_translate"] = render.pending_translation(verdict) and not needs_judgement(verdict, llm)
+        if needs_judgement(verdict, llm) or row["_translate"]:
             if failures.get(row["nid"], 0) < max_failures:
                 eligible.append(row)
         else:
@@ -934,7 +935,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                  index.get(r["source"], {}).get("editorial_lane") == "practical"]
     events = [r for r in eligible if r["score"] >= floor and scoring.event_topic(r)
               and priority(user_rules, r) != "less"]
-    general = [r for r in eligible if r["score"] >= llm_floor]
+    general = [r for r in eligible if r["_translate"] or r["score"] >= llm_floor]
     # Preserve lane rotation and score floors. These are assessment preferences only.
     practical.sort(key=lambda r: priority(user_rules, r) not in ("less", "digest")
                    and scoring.developer_guide(r), reverse=True)
@@ -1002,7 +1003,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
             if llm_used >= max_llm:
                 break
             verdict = get_verdict(store, row["nid"])
-            if needs_judgement(verdict, llm):
+            if needs_judgement(verdict, llm) or render.pending_translation(verdict):
                 if failures.get(row["nid"], 0) >= max_failures:
                     # This item keeps breaking the judge; it must not keep the
                     # items below it from being judged on every cycle.
@@ -1011,9 +1012,23 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                     remaining = judge_budget-(time.monotonic()-started)
                     if remaining <= 0:
                         break
-                    llm_used += 1  # Attempts, including failures, consume the allowance.
-                    with http.request_budget(remaining):
-                        verdict = llm.judge(row, group=row.get("source_group"))
+                    if needs_judgement(verdict, llm):
+                        llm_used += 1  # Attempts, including failures, consume the allowance.
+                        with http.request_budget(remaining):
+                            verdict = llm.judge(row, group=row.get("source_group"))
+                        if (verdict and verdict.get("verdict") == "skip"
+                                and index.get(row["source"], {}).get("author_article")):
+                            verdict = measured_lead(row, verdict)
+                    if render.pending_translation(verdict):
+                        # Persist the assessment before spending another slot. A failed
+                        # translation resumes from the same evidence on the next pass.
+                        set_verdict(store, row["nid"], verdict)
+                        remaining = judge_budget-(time.monotonic()-started)
+                        if llm_used >= max_llm or remaining <= 0:
+                            break
+                        llm_used += 1
+                        with http.request_budget(remaining):
+                            verdict = llm.translate_lead(row, verdict)
                 except Exception as exc:
                     if str(exc) == "editor budget exhausted":
                         # Only announcements already offered in this batch may use
@@ -1045,8 +1060,6 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                     if store.kv_get("editor_limited_at"):
                         store.kv_set("editor_limited_at", "")
                         store.kv_set("limited_announcements", "[]")
-                    if verdict.get("verdict") == "skip" and index.get(row["source"], {}).get("author_article"):
-                        verdict = measured_lead(row, verdict)
                     set_verdict(store, row["nid"], verdict)
                     remember_ready(row, verdict)
                     turn = (turn + 1) % len(lanes)
@@ -1265,6 +1278,9 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         if too_old_to_send(row, cfg):
             if not dry:
                 store.mark(row["nid"], "stale")
+            continue
+        if render.pending_translation(verdict):
+            reasons["waiting_editor"] += 1
             continue
         # A reopened author signal stays on hold across restarts, including
         # offline digests. Only a decision for this feed can release it.

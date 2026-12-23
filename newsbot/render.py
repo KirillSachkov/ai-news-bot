@@ -122,14 +122,24 @@ def original_only(verdict):
     return bool(verdict and verdict.get("review_only") and verdict.get("verdict") == "skip")
 
 
+def pending_translation(verdict):
+    return bool(verdict and verdict.get("review_only") and not verdict.get("translated_lead"))
+
+
+def repeat_copy(item, verdict):
+    """Include the original for historical comparisons, never for delivery."""
+    if pending_translation(verdict) and (item.get("extra") or {}).get("author_article"):
+        quotes = article_excerpts(item, verdict)
+        if quotes:
+            return "", quotes
+    return article_copy(item, verdict)
+
+
 def article_copy(item, verdict=None):
     """A reusable headline and paragraphs, or no news post until there is copy."""
     verdict = verdict if isinstance(verdict, dict) else {}
-    if original_only(verdict):
-        quotes = article_excerpts(item, verdict)
-        if not quotes or not (item.get("extra") or {}).get("author_article"):
-            return None
-        return "Нужна сверка с источником", ["«" + quotes[0] + "»"]
+    if verdict.get("review_only") and (pending_translation(verdict) or not valid_lead(item, verdict)):
+        return None
     summary = verdict.get("summary_ru")
     title = verdict.get("title_ru") or item.get("title")
     uncertain = uncertain_event(item) or bool(_TENTATIVE.search(item.get("summary") or ""))
@@ -194,12 +204,59 @@ def article_excerpts(item, verdict):
 ANGLE_TYPES = {"measurement":"Измерение", "opinion":"Мнение", "experience":"Опыт"}
 
 
-def figures(text, original=False):
+def quantities(text, original=False):
     # English thousands separators and Russian narrow spaces represent the same count.
     if original:
         text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
     text = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", text)
-    return {n.replace(",", ".").replace(" ", "") for n in re.findall(r"\d+(?:[.,]\d+)?(?: *%)?", text)}
+    # A shared suffix applies to both ends of a range, e.g. 500–800k.
+    text = re.sub(r"\b(\d+)\s*[-–]\s*(\d+)\s*(?:k|тыс(?:яч)?)\b", r"\g<1>000–\g<2>000", text, flags=re.I)
+    return [n.replace(",", ".").replace(" ", "") for n in re.findall(r"\d+(?:[.,]\d+)?(?: *%)?", text)]
+
+
+def figures(text, original=False):
+    return set(quantities(text, original))
+
+
+def valid_lead(item, verdict):
+    title, summary = verdict.get("title_ru"), verdict.get("summary_ru")
+    if not isinstance(title, str) or not isinstance(summary, str) or not title.strip() or not summary.strip():
+        return False
+    text = title + " " + summary
+    if (len(summary) > 320 or " ".join(complete_sentences(summary)) != summary
+            or re.search(r"сверк|сверить|проверь|нужна проверка|\b(?:[a-z]+ ){3}[a-z]+\b|ensemble", text, re.I)):
+        return False
+    source = " ".join(article_excerpts(item, verdict))
+    if (re.search(r"\bensembles\b", source, re.I)
+            and re.search(r"\d\s+(?:активных )?(?:ИИ-)?агент", text, re.I)):
+        return False
+
+    def ordered_values(value, original=False):
+        percent = r"(\d+(?:[.,]\d+)?)\s*[-–]\s*(\d+(?:[.,]\d+)?)\s*%"
+        value = re.sub(percent, r"\1%–\2%", value)
+        return sorted(quantities(value, original), key=lambda n: "%" in n)
+
+    # A percentage can move to the conclusion. Preserve the order of the
+    # remaining observations, including the endpoints of each interval.
+    if not source or ordered_values(source, original=True) != ordered_values(summary):
+        return False
+    # Guard the distinctions that change the meaning of measured observations.
+    units = (
+        (r"\bensembles\b", r"(?:команд|групп|ансамбл)\w* (?:ИИ-)?агент"),
+        (r"\bsubagents\b", r"субагент"),
+        (r"\bagents\b", r"агент"),
+        (r"\bactive teams\b", r"команд"),
+        (r"\baverage\b", r"средн"),
+        (r"\bmedian\b", r"медиан"),
+        (r"\bhours?\b", r"час(?:а|ов|ы|у|е)?\b|ежечас"),
+        (r"\bdays?\b", r"день|дн|сут"),
+        (r"\bweeks?\b", r"недел"),
+        (r"\bmonths?\b", r"месяц"),
+        (r"~|\b(?:about|roughly|approximately)\b", r"около|примерно|порядка|приблизительно"),
+        (r"\bcompartment\b", r"част[ьи]|сегмент"),
+        (r"\breviewers each\b", r"кажд|\bпо \d"),
+    )
+    return all(not re.search(en, source, re.I) or re.search(ru, summary, re.I) for en, ru in units)
 
 
 _ATTEMPT = re.compile(r"\b(?:attempt(?:s|ed|ing)?|tried|trying) to\b", re.I)
@@ -214,7 +271,7 @@ def supported(text, excerpts):
 
 
 def author_lead(item, verdict):
-    """Keep a lead for manual review when later claims fail the evidence checks."""
+    """Keep only the evidence for the lead when later claims fail validation."""
     excerpts = article_excerpts(item, verdict)
     summary = verdict["summary_ru"]
     if not excerpts or supported(verdict["title_ru"] + " " + summary, excerpts):
@@ -230,7 +287,7 @@ def author_lead(item, verdict):
     evidence = [q for q in excerpts if figures(first) and supported(first, [q])]
     if not evidence:
         return verdict
-    return dict(verdict, title_ru="Нужна сверка с источником", summary_ru=first,
+    return dict(verdict, title_ru="", summary_ru=first,
                 excerpts=evidence, angles=[], review_only=True)
 
 
@@ -302,7 +359,7 @@ def draft_button(nid):
 
 
 def facts_card(item, verdict):
-    if not (item.get("extra") or {}).get("author_article") or not article_copy(item, verdict):
+    if not (item.get("extra") or {}).get("author_article") or not repeat_copy(item, verdict):
         return ""
     link = source_link(item.get("url"))
     if not link:

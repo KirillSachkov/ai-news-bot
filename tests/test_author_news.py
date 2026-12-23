@@ -14,6 +14,14 @@ CFG = dict(json.loads((ROOT / "config.json").read_text()), politeness_delay_seco
 SOURCES = json.loads((ROOT / "sources.json").read_text())["sources"]
 
 
+ACTIVITY = dict(title_ru="Исследователи измерили активность агентов",
+                summary_ru="По всем командам авторов в среднем за час работали 8 200 агентов.")
+
+
+def reply(post):
+    return json.dumps(post), 1, 1
+
+
 class Authors(StoreCase):
     def setUp(self):
         super().setUp()
@@ -236,12 +244,15 @@ class Authors(StoreCase):
         first = "По словам автора, команда выполнила первый план за 4 месяца."
         verdict = judged(8, title_ru="Команда отказалась от планирования",
                          summary_ru=first+" Производительность выросла на 90%.", excerpts=[quote])
-        with patch.object(self.editor, "_chat", return_value=(json.dumps(verdict), 1, 1)):
+        post = dict(title_ru="Команда выполнила первый план за 4 месяца", summary_ru=first)
+        with patch.object(self.editor, "_chat", side_effect=[reply(verdict), reply(post)]) as chat:
             pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.assertNotIn("90%", chat.call_args.args[0][-1]["content"])
         self.assertEqual(self.runner.maybe_deliver(), 1)
         _, card, opts = self.tg.messages[-1]
         self.assertIn(first, card)
-        self.assertIn("сверка", card)
+        self.assertNotIn("сверка", card)
+        self.assertIn(post["title_ru"], card)
         self.assertNotIn("90%", card)
         self.assertNotIn(verdict["title_ru"], card)
         self.assertIn("Факты", str(opts))
@@ -261,23 +272,79 @@ class Authors(StoreCase):
         verdict["summary_ru"] = "В тестах модель пыталась скрыть ошибки в 40% случаев."
         self.assertTrue(render.item_card(item, verdict, draft=True))
 
-    def test_borderline_measured_usage_is_a_silent_original_only(self):
+    def test_borderline_measurement_arrives_in_russian_without_sound(self):
         quote = "On average, 8,200 active agents worked per hour across our teams."
         date = iso(2)
         self.collect("metr", ("Agent activity in production", "https://metr.org/a", date, quote))
         self.runner.cfg = dict(CFG, ordinary_sound=True)
         self.runner.handle_message({"chat":{"id":1}, "text":"Агенты сразу"})
-        with patch.object(self.editor, "_chat", return_value=(json.dumps(judged(6)), 1, 1)) as chat:
-            pipeline.rerank_pending(self.store, SOURCES, self.runner.cfg, self.editor, fast=True)
-        self.assertEqual(chat.call_count, 1)
+        answers = [reply(judged(6)), reply(ACTIVITY)]
+        with patch.object(self.editor, "_chat", side_effect=answers) as chat:
+            stats = pipeline.rerank_pending(self.store, SOURCES, self.runner.cfg, self.editor, fast=True)
+        self.assertEqual(stats["llm_calls"], 2)
+        self.assertEqual(chat.call_count, 2)
         self.assertFalse(pipeline.select_due(self.store, SOURCES, dict(CFG, max_per_day=0), llm=self.editor))
         self.assertEqual(self.runner.maybe_deliver(), 1)
         _, card, opts = self.tg.messages[-1]
-        for part in ("Нужна сверка", quote, date[:10], "https://metr.org/a"):
+        self.assertNotIn(quote, card)
+        self.assertNotIn("сверк", card)
+        for part in (*ACTIVITY.values(), date[:10], "https://metr.org/a"):
             self.assertIn(part, card)
         self.assertTrue(opts["silent"])
         self.assertNotIn("Черновик", str(opts))
         self.assertEqual(self.runner.maybe_deliver(), 0)
+
+    def test_translation_retries_from_evidence_in_next_budgeted_slot(self):
+        quote = ("In the compartment we had access to, hundreds of thousands of ensembles had been active "
+                 "at some point in the week of November 7th to November 13th – ~50,000 of which had been "
+                 "active in any given hour on average.")
+        self.collect("metr", ("Anthropic agent assessment", "https://metr.org/a", iso(), quote))
+        cfg = dict(CFG, llm_fast_max_per_cycle=1)
+        title = "METR измерил активность команд ИИ-агентов в Anthropic"
+        summary = ("За неделю с 7 по 13 ноября в исследованной части системы работали сотни тысяч команд агентов. "
+                   "В среднем за час были активны около 50 000 команд.")
+        post = dict(title_ru=title, summary_ru=summary)
+        wrong = dict(post, summary_ru=summary.replace("команд", "агентов"))
+        with patch.object(self.editor, "_chat", side_effect=[reply(judged(6)), reply(wrong), reply(post)]) as chat:
+            for ready in (False, False, True):
+                stats = pipeline.rerank_pending(self.store, SOURCES, cfg, self.editor, fast=True)
+                self.assertEqual(stats["llm_calls"], 1)
+                picks = pipeline.select_due(self.store, SOURCES, cfg, llm=self.editor)
+                self.assertEqual(bool(picks), ready)
+            self.assertEqual(chat.call_count, 3)
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        self.assertIn(summary, self.tg.messages[-1][1])
+        sent, = self.store.recent_sent(1)
+        translated = pipeline.get_verdict(self.store, sent["nid"])
+        for bad in (dict(title_ru="В Anthropic за час работают 50 000 агентов"),
+                    dict(summary_ru=summary.replace("час", "день")),
+                    dict(summary_ru=summary.replace("около ", "")),
+                    dict(title_ru="Нужна сверка с источником")):
+            with self.subTest(bad=bad):
+                self.assertFalse(render.item_card(sent, dict(translated, **bad)))
+
+    def test_human_review_preserves_scale_and_per_person_rate(self):
+        quote = ("humans review roughly 0.004–0.01% of actions flagged by the first stage of async misalignment "
+                 "monitoring: two reviewers each review ~15–25 transcripts per day in any depth, out of "
+                 "~500–800k flags per day.")
+        self.collect("metr", ("Anthropic agent oversight", "https://metr.org/a", iso(), quote))
+        row, = self.store.pending()
+        signal = judged(8, review_only=True, excerpts=[quote], profile_tag=self.editor.profile_tag)
+        pipeline.set_verdict(self.store, row["nid"], signal)
+        summary = ("METR изучил системы контроля и мониторинга агентов Anthropic. Два проверяющих "
+                   "просматривают примерно по 15–25 записей диалогов в день, тогда как система фиксирует "
+                   "около 500 000–800 000 сигналов ежедневно. Доля проверенных сигналов составляет примерно "
+                   "0,004–0,01%.")
+        post = dict(title_ru="Как в Anthropic следят за действиями агентов", summary_ru=summary)
+        with patch.object(self.editor, "_chat", return_value=reply(post)):
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.runner.cfg = dict(CFG, evening_hour=0)
+        self.runner.evening_roundup()
+        _, text, options = self.tg.messages[-1]
+        self.assertIn(summary, text)
+        self.assertNotIn(quote, text)
+        self.assertIn("Факты", str(options))
+        self.assertTrue(options["silent"])
 
     def test_borderline_signal_excludes_noise_or_a_negative_preference(self):
         quote = "On average, 8,200 active agents worked per hour across our teams."
@@ -298,7 +365,9 @@ class Authors(StoreCase):
         quote = "Our first project took 7 weeks, then the next took 3 weeks."
         self.collect("boris_cherny", ("Building agents", "https://example.org/a", iso(), quote))
         self.runner.handle_message({"chat":{"id":1}, "text":"Агенты тихо"})
-        with patch.object(self.editor, "_chat", return_value=(json.dumps(judged(6)), 1, 1)):
+        post = dict(title_ru="Команда потратила на второй проект меньше времени",
+                    summary_ru="По словам авторов, первый проект занял 7 недель, следующий – 3 недели.")
+        with patch.object(self.editor, "_chat", side_effect=[reply(judged(6)), reply(post)]):
             pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
         self.assertEqual(self.runner.maybe_deliver(), 0)
         self.assertTrue(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
@@ -327,7 +396,7 @@ class Authors(StoreCase):
         quote = "On average, 8,200 active agents worked per hour across our teams."
         self.collect("metr", ("Agent alignment", "https://metr.org/a", iso(22),
                               "Context about errors. " * 40 + quote))
-        answers = [(json.dumps(judged(6)), 1, 1), ('{"duplicate_of":null}', 1, 1)]
+        answers = [reply(judged(6)), reply(ACTIVITY), reply(dict(duplicate_of=None))]
         with patch.object(self.editor, "_chat", side_effect=answers) as chat:
             pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
         prompt = chat.call_args.args[0][-1]["content"]
@@ -348,12 +417,14 @@ class Authors(StoreCase):
         self.collect("metr", ("Agent alignment", "https://metr.org/a", iso(22), quote))
         recent = pipeline.recent_sent(self.store, CFG)
         answer = {"duplicate_of": 1 + [e["nid"] for e in recent].index(previous)}
-        answers = [(json.dumps(judged(6)), 1, 1), (json.dumps(answer), 1, 1)]
+        post = dict(title_ru="Исследователи оценили масштаб работы групп агентов",
+                    summary_ru="За неделю работали тысячи групп агентов. В среднем за час были активны 50 000 групп.")
+        answers = [reply(judged(6)), reply(post), reply(answer)]
         with patch.object(self.editor, "_chat", side_effect=answers):
             pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
         self.runner.cfg = dict(CFG, min_gap_minutes=0)
         self.assertEqual(self.runner.maybe_deliver(), 1)
-        self.assertIn(quote, self.tg.messages[-1][1])
+        self.assertIn(post["summary_ru"], self.tg.messages[-1][1])
         self.assertTrue(self.tg.messages[-1][2]["silent"])
 
     def test_competing_activity_estimates_do_not_overrule_the_editor(self):
@@ -361,7 +432,8 @@ class Authors(StoreCase):
         quote = ("On average, 8,200 active teams worked per hour or 50,000 active teams worked "
                  "per hour depending on the estimate.")
         self.collect("metr", ("Agent alignment", "https://metr.org/a", iso(22), quote))
-        answers = [(json.dumps(judged(6)), 1, 1), ('{"duplicate_of":1}', 1, 1)]
+        post = dict(title_ru="Исследователи оценили активность команд", summary_ru="В среднем за час работало 8 200 или 50 000 команд в зависимости от оценки.")
+        answers = [reply(judged(6)), reply(post), reply(dict(duplicate_of=1))]
         with patch.object(self.editor, "_chat", side_effect=answers):
             pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
         self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
@@ -372,7 +444,8 @@ class Authors(StoreCase):
         self.send(previous)
         quote = "On average, 500,000 active teams worked per hour across our projects."
         self.collect("metr", ("Agent alignment", "https://metr.org/a", iso(22), quote))
-        answers = [(json.dumps(judged(6)), 1, 1), ('{"duplicate_of":1}', 1, 1)]
+        post = dict(title_ru="Исследователи оценили активность команд", summary_ru="В среднем за час в проектах авторов работали 500 000 команд.")
+        answers = [reply(judged(6)), reply(post), reply(dict(duplicate_of=1))]
         with patch.object(self.editor, "_chat", side_effect=answers):
             pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
         self.runner.cfg = dict(CFG, min_gap_minutes=0)
@@ -404,11 +477,13 @@ class Authors(StoreCase):
                 self.collect("metr", ("Agent alignment", f"https://metr.org/{number}", iso(22), quote))
                 row, = self.store.pending()
                 pipeline.set_verdict(self.store, row["nid"], judged(
-                    6, review_only=True, excerpts=[quote], profile_tag=self.editor.profile_tag))
+                    6, review_only=True, translated_lead=True, excerpts=[quote], profile_tag=self.editor.profile_tag,
+                    title_ru="Исследователи подсчитали число активных команд",
+                    summary_ru="В среднем за час в проектах авторов работали 50 000 команд."))
                 recent = pipeline.recent_sent(self.store, CFG)
                 answer = {"duplicate_of": 1 + [e["nid"] for e in recent].index(general)}
                 with patch.object(self.editor, "_chat", return_value=(json.dumps(answer), 1, 1)):
-                    pipeline.check_repeats(self.store, SOURCES, CFG, self.editor)
+                    self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), 1)
                 selected = pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True)
                 self.store.mark(row["nid"], "duplicate")
                 self.assertFalse(selected)
@@ -444,6 +519,11 @@ class Authors(StoreCase):
                 6, review_only=True, excerpts=[row["summary"]], profile_tag=self.editor.profile_tag))
             pipeline.save_repeat_state(self.store, nid, self.store.last_send_id(), prior)
             self.store.mark(nid, "duplicate")
+        self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor, limit=0), 0)
+        self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, digest=True))
+        with patch.object(self.editor, "_chat", return_value=reply(ACTIVITY)) as translation:
+            pipeline.rerank_pending(self.store, SOURCES, dict(CFG, llm_repeat_checks_per_cycle=0), self.editor)
+        self.assertEqual(translation.call_count, 1)
         answers = [('{"duplicate_of":999}', 1, 1), ('{"duplicate_of":1}', 1, 1)]
         with patch.object(self.editor, "_chat", side_effect=answers):
             for limit in (0, 1):
@@ -463,8 +543,16 @@ class Authors(StoreCase):
         for row in (old, new):
             pipeline.set_verdict(self.store, row["nid"], signal)
         self.send(old["nid"])
+        self.assertFalse(render.item_card(old, signal))
+        self.runner.handle_callback({"data":"facts|%d" % old["nid"], "id":"a", "message":{"chat":{"id":1}}})
+        self.assertIn(quote, self.tg.messages[-1][1])
         pipeline.save_repeat_state(self.store, new["nid"], self.store.last_send_id(), old["nid"])
         self.store.mark(new["nid"], "duplicate")
+        self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor, limit=0), 0)
+        self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, digest=True))
+        with patch.object(self.editor, "_chat", return_value=reply(ACTIVITY)) as translation:
+            pipeline.rerank_pending(self.store, SOURCES, dict(CFG, llm_repeat_checks_per_cycle=0), self.editor)
+        self.assertEqual(translation.call_count, 1)
         answers = [TimeoutError(), ('{"duplicate_of":1,"reason":"Те же 8200 агентов в час"}', 1, 1)]
         with patch.object(self.editor, "_chat", side_effect=answers) as chat:
             for expected in (1, 1, 0):
@@ -492,6 +580,11 @@ class Authors(StoreCase):
             self.store.mark(nid, status, sent=status == "sent")
             pipeline.save_repeat_state(self.store, nid, self.store.last_send_id(), previous)
             ids.append(nid)
+        self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor, limit=0), 0)
+        self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, digest=True))
+        with patch.object(self.editor, "_chat", return_value=reply(dict(title_ru="Как люди проверяли записи", summary_ru=lead["summary_ru"]))) as translation:
+            pipeline.rerank_pending(self.store, SOURCES, dict(CFG, llm_repeat_checks_per_cycle=0), self.editor)
+        self.assertEqual(translation.call_count, 1)
         answers = [TimeoutError(), ('{"duplicate_of":null}', 1, 1)]
         with patch.object(self.editor, "_chat", side_effect=answers) as chat:
             for limit in (0, 1):

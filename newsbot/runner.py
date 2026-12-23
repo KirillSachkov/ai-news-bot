@@ -291,7 +291,7 @@ class Runner:
             if (row.get("extra") or {}).get("author_article"):
                 title += " · " + row["published"][:10]
             titles.append(title)
-            detail = paragraphs[0] if len(paragraphs[0]) <= 220 else ""
+            detail = paragraphs[0] if len(paragraphs[0]) <= 220 or (verdict or {}).get("translated_lead") else ""
             line = "<b>" + number + render.esc(title) + "</b>"
             if detail:
                 line += "\n" + render.esc(detail)

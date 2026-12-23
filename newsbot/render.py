@@ -211,7 +211,8 @@ def quantities(text, original=False):
     text = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", text)
     # Expand shared suffixes before parsing individual values.
     number = r"\d+(?:[.,]\d+)?"
-    scale = r"(?:[kк]|тыс(?:яч[аи]?)?)\b"
+    # Separate «к» is a preposition, e.g. «50 к пятнице».
+    scale = r"(?:k|(?<=\d)к|тыс(?:яч[аи]?)?)\b"
     text = re.sub(rf"({number})\s*[-–—]\s*({number})\s*({scale}|%)",
                   r"\1\3–\2\3", text, flags=re.I)
     values = []

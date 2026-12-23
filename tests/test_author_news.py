@@ -341,6 +341,16 @@ class Authors(StoreCase):
                 self.assertFalse(render.item_card(item, dict(signal, summary_ru=wrong)))
                 self.assertTrue(render.item_card(item, dict(signal, summary_ru=right)))
 
+    def test_russian_preposition_is_not_a_thousands_suffix(self):
+        quote = "The number of agents reached 50k by Friday."
+        item = dict(summary=quote, url="https://metr.org/a", extra={"author_article":True})
+        signal = judged(8, review_only=True, translated_lead=True, excerpts=[quote],
+                        title_ru="Исследователи подсчитали число агентов")
+        for count, ready in (("50", False), ("50к", True), ("50 000", True)):
+            with self.subTest(count=count):
+                signal["summary_ru"] = f"Число агентов достигло {count} к пятнице."
+                self.assertEqual(bool(render.item_card(item, signal)), ready)
+
     def test_thousands_cannot_be_lost_from_counts_or_ranges(self):
         for raw, good, bad in (("500k–800k", "500 000–800 000", "500–800"),
                                ("500–800k", "500–800 тыс.", "500–800"),

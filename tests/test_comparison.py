@@ -94,3 +94,43 @@ class Comparison(StoreCase):
             comparison.poll(self.store, self.runner.cfg)
         self.assertIn("Не удалось проверить", self.message("/weekly"))
         self.assertFalse(self.store.source_health())
+
+    def test_posts_without_links_affect_only_weekly_topic_counts(self):
+        from newsbot import comparison
+        self.send(self.add("AI coding agents"))
+        def preview(url, **kw):
+            name = url.rsplit("/", 1)[-1]
+            page = f'''<div class="tgme_widget_message " data-post="{name}/7">
+                <div class="tgme_widget_message_text js-message_text">Агенты для видео. Частный текст</div>
+                <time datetime="{iso(1)}"></time></div></section>'''
+            return http.FetchResult(200, page.encode(), {})
+        with patch.object(http, "fetch", side_effect=preview):
+            for _ in range(2):
+                comparison.poll(self.store, self.runner.cfg)
+        text = self.message("/weekly")
+        self.assertIn("Агенты · 1 · 1 · 1 · 1", text)
+        self.assertIn("Видео · 1 · 1 · 1 · 0", text)
+        self.assertNotIn("Частный текст", "".join(self.store.db.iterdump()))
+        self.assertFalse(preferences.rules(self.store))
+        self.assertFalse(self.store.pending())
+        self.assertTrue(all(len(m[1].encode("utf-16-le")) <= 8192 for m in self.tg.messages))
+
+    def test_post_link_uses_local_index_only_and_unknown_post_requests_a_forward(self):
+        self.add("AI coding agents", status="expired")
+        self.message("https://example.com/1", forward_origin={"type":"channel", "chat":{"username":"sample"},
+                       "message_id":12, "date":int(datetime.now(timezone.utc).timestamp())-60})
+        with patch.object(http, "fetch", side_effect=AssertionError("unexpected network")):
+            self.assertIn("истекло ожидание", self.message("https://t.me/sample/12?single"))
+            self.assertIn("Перешли", self.message("https://t.me/other/888"))
+        self.assertFalse(preferences.rules(self.store))
+
+    def test_long_report_splits_at_complete_lines(self):
+        from newsbot import comparison
+        for index in range(120):
+            comparison.record(self.store, "channel_%d" % index, 1, iso(1),
+                              ["https://example.org/%d" % index], "reference")
+        self.message("/weekly")
+        self.assertGreater(len(self.tg.messages), 1)
+        for _, body, _ in self.tg.messages:
+            self.assertLessEqual(len(body.encode("utf-16-le")), 8192)
+            self.assertEqual(body.count("<a "), body.count("</a>"))

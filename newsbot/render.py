@@ -33,11 +33,12 @@ def message_parts(text, limit=3900):
     """Status/source lines have self-contained tags; split only between lines."""
     parts, lines, size = [], [], 0
     for line in text.splitlines():
-        if lines and size+len(line)+1 > limit:
+        units = len(line.encode("utf-16-le")) // 2
+        if lines and size + units + 1 > limit:
             parts.append("\n".join(lines))
             lines, size = [], 0
         lines.append(line)
-        size += len(line)+1
+        size += units + 1
     if lines:
         parts.append("\n".join(lines))
     return parts
@@ -173,6 +174,8 @@ def article_angles(item, verdict):
         if not all(isinstance(s, str) for s in (kind, text, evidence)):
             continue
         text, evidence = " ".join(text.split()), " ".join(evidence.split())
+        if (uncertain_event(item) and _CLAIM.search(text) and not _TENTATIVE.search(text)):
+            continue
         if (kind not in ANGLE_TYPES or not 8 <= len(evidence) <= 180 or evidence not in source
                 or len(text) > 280 or not russian_prose(text) or list(complete_sentences(text)) != [text]
                 or evidence in seen or text in seen or text in str(verdict.get("summary_ru"))):

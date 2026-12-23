@@ -36,11 +36,17 @@ def links(values):
     return result
 
 
-def record(store, channel, post, stamp, urls, kind):
+def classify(text):
+    text = text.lower()
+    return [root for root, terms in preferences.TOPICS.items() if any(term in text for term in terms)]
+
+
+def record(store, channel, post, stamp, urls, kind, topics=()):
     with store.db:
         store.db.executemany("INSERT OR IGNORE INTO comparison_links VALUES (?,?,?,?,?)",
                              [(channel, post, stamp, url, kind) for url in urls or [""]])
-        store.db.execute("DELETE FROM comparison_links WHERE stamp < datetime('now','-15 days')")
+        store.db.executemany("INSERT OR IGNORE INTO comparison_topics VALUES (?,?,?,?,?)",
+                             [(channel, post, stamp, kind, topic) for topic in topics])
 
 
 def lookup(store, url):
@@ -82,9 +88,16 @@ def forwarded(store, message, cfg):
     entities = message.get("entities") or message.get("caption_entities") or []
     urls = links([e.get("url") for e in entities if e.get("type") == "text_link"]
                  + [u.rstrip(".,;:!?)»") for u in re.findall(r'https?://[^\s<>"«]+', text)])
+    known_post = re.fullmatch(r"https?://t\.me/(?:s/)?([\w]{4,32})/([0-9]{1,16})/?(?:\?\S*)?", text.strip(), re.I)
+    if not origin and known_post:
+        channel, number = handle(known_post[1]), int(known_post[2])
+        urls = [row[0] for row in store.db.execute(
+            "SELECT url FROM comparison_links WHERE channel=? AND post=? AND url!=''", (channel, number))]
+        if not urls:
+            return "В локальной сверке нет первоисточника. Перешли сам пост или прямую ссылку.", []
     if not urls or message.get("has_protected_content"):
         return "Для разбора пришли прямую ссылку на первоисточник.", []
-    if stamp and channel and isinstance(number, int):
+    if stamp and channel and isinstance(number, int) and not known_post:
         kind = "own" if channel == handle(cfg.get("owner_channel")) else "forward"
         record(store, channel, number, datetime.fromtimestamp(stamp, timezone.utc).isoformat(), urls, kind)
     lines = ["<b>Сверка с лентой</b>"]
@@ -93,12 +106,36 @@ def forwarded(store, message, cfg):
         row = lookup(store, url)
         if row:
             titles.append(store.item(row["nid"])["title"])
-        lines.append(render.source_link(url) + " · " + diagnosis(store, row))
+        label = render.esc_clip(urlsplit(url).hostname, 60)
+        lines.append(label + " · " + diagnosis(store, row))
     lines.append("Для настройки напиши тему и частоту, например «Агенты чаще». Сверка за неделю – /weekly.")
     # Only controlled vocabulary can enter preferences, and only on a tap.
-    tokens = " ".join(titles + [text]).lower()
-    topics = [root for root, terms in preferences.TOPICS.items() if any(term in tokens for term in terms)]
+    topics = classify(" ".join(titles + [text]))
+    if known_post and not topics:
+        topics = [row[0] for row in store.db.execute(
+            "SELECT topic FROM comparison_topics WHERE channel=? AND post=?", (channel, number))
+            if row[0] in preferences.TOPIC_NAMES]
     return "\n".join(lines), topics or ["агент", "лимит", "контекст"]
+
+
+def topic_report(store, start):
+    external, own, delivered = Counter(), Counter(), Counter()
+    sources = defaultdict(set)
+    for row in store.db.execute("SELECT * FROM comparison_topics WHERE stamp BETWEEN ? AND ?", (start, utc_now())):
+        topic = row["topic"]
+        if row["kind"] == "own":
+            own[topic] += 1
+        else:
+            external[topic] += 1
+            sources[topic].add(row["channel"])
+    for row in store.db.execute("SELECT title,summary FROM items WHERE sent_at>=?", (start,)):
+        delivered.update(classify(row["title"] + " " + (row["summary"] or "")))
+    lines = ["<b>Темы по словам</b> · чужие посты · каналов · свои посты · доставлено ботом"]
+    for topic, label in preferences.TOPIC_NAMES.items():
+        if external[topic] or own[topic] or delivered[topic]:
+            lines.append("%s · %d · %d · %d · %d" %
+                         (label, external[topic], len(sources[topic]), own[topic], delivered[topic]))
+    return lines if len(lines) > 1 else []
 
 
 def report(store):
@@ -150,6 +187,7 @@ def report(store):
         lines.append("@%s · раньше %d из %d" % (name, count, len(entries)))
     lines.append("Свой канал · ссылок %d · доставлено до поста %d" %
                  (len(own), sum((lead(key, row) or 0) > 0 for key, row in own.items())))
+    lines.extend(topic_report(store, start))
     if misses:
         lines.append("<b>Последние опоздания и пропуски</b>")
         lines.extend(misses[-5:][::-1])
@@ -199,7 +237,8 @@ def poll(store, cfg, stop=None):
                         continue
                     body = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', rest, re.S)
                     hrefs = re.findall(r'href="([^"]+)"', body[1]) if body else []
-                    record(store, name, int(number), stamp, links(map(unescape, hrefs)), kind)
+                    topics = classify(feeds.strip_html(body[1])) if body else []
+                    record(store, name, int(number), stamp, links(map(unescape, hrefs)), kind, topics)
                 if not ids:
                     if not before:
                         raise ValueError("empty preview")
@@ -213,6 +252,9 @@ def poll(store, cfg, stop=None):
             failures.append(name)
         if stop and stop.wait(1):
             return
+    with store.db:
+        store.db.execute("DELETE FROM comparison_links WHERE stamp < ?", (start,))
+        store.db.execute("DELETE FROM comparison_topics WHERE stamp < ?", (start,))
     store.kv_set("comparison_failures", ", ".join(failures))
     store.kv_set("comparison_updated", utc_now())
 

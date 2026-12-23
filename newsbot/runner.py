@@ -231,7 +231,7 @@ class Runner:
             if pipeline.too_old_to_send(row, self.cfg):
                 self.store.finish_digest(False, discard="stale")
                 continue
-            if kind == "breaking" and pipeline.item_age_hours(row) > 12:
+            if kind == "breaking" and pipeline.item_age_hours(row) > min(12, float(self.cfg.get("max_age_hours", 6))):
                 self.store.finish_digest(False, discard="pending")
                 continue
             text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
@@ -423,7 +423,8 @@ class Runner:
                 or re.match(r"https?://", text)):
             reply, topics = comparison.forwarded(self.store, message, self.cfg)
             buttons = [[(preferences.TOPIC_NAMES[t]+" чаще", "more|" + t)] for t in topics[:3]]
-            self.tg.send_message(chat_id, reply, keyboard=controls(buttons) if buttons else None, silent=True)
+            for part in render.message_parts(reply):
+                self.tg.send_message(chat_id, part, keyboard=controls(buttons) if buttons else None, silent=True)
             return
         command = text.split()[0].split("@")[0].lower() if text else ""
         if command in ("/start", "/help"):

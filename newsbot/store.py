@@ -129,6 +129,10 @@ CREATE TABLE IF NOT EXISTS ideas (
 CREATE INDEX IF NOT EXISTS idx_ideas_featured ON ideas(featured,published);
 CREATE INDEX IF NOT EXISTS idx_ideas_date ON ideas(published);
 
+CREATE TABLE IF NOT EXISTS comparison_topics (
+    channel TEXT NOT NULL, post INTEGER NOT NULL, stamp TEXT NOT NULL, kind TEXT NOT NULL,
+    topic TEXT NOT NULL, PRIMARY KEY(channel,post,topic)
+);
 CREATE TABLE IF NOT EXISTS comparison_links (
     channel TEXT NOT NULL, post INTEGER NOT NULL, stamp TEXT NOT NULL,
     url TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(channel,post,url)

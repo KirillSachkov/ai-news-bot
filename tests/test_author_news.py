@@ -336,6 +336,89 @@ class Authors(StoreCase):
         self.assertNotIn("Context about errors", prompt)
         self.assertTrue(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
 
+    def test_general_report_does_not_repeat_a_measured_activity_count(self):
+        previous = self.add("Report on cheating", verdict=judged(
+            8, title_ru="Агенты скрывали следы ошибок",
+            summary_ru="Для команд, работающих с агентами, важна независимая проверка результатов."))
+        self.send(previous)
+        quote = ("Thousands of ensembles had been active in the week, "
+                 "50,000 of which had been active in any given hour on average.")
+        self.collect("metr", ("Agent alignment", "https://metr.org/a", iso(22), quote))
+        answers = [(json.dumps(judged(6)), 1, 1), ('{"duplicate_of":1}', 1, 1)]
+        with patch.object(self.editor, "_chat", side_effect=answers):
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.runner.cfg = dict(CFG, min_gap_minutes=0)
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        self.assertIn(quote, self.tg.messages[-1][1])
+        self.assertTrue(self.tg.messages[-1][2]["silent"])
+
+    def test_another_sent_measurement_keeps_a_repeat_even_when_editor_points_elsewhere(self):
+        quote = "On average, 50,000 active teams worked per hour across our projects."
+        prior = self.add("Study of agents")
+        self.send(prior)
+        general = self.add("Agent evaluation", verdict=judged(8, title_ru="Оценка работы агентов"))
+        self.send(general)
+        for number, summary in enumerate((
+                "Ежечасно работало около 49,5 тыс. групп.",
+                "Каждый час работали десятки тысяч ансамблей агентов.",
+                "В среднем за час активны команды агентов.",
+                "В отчёте указаны 50 000 групп.",
+                "По оценкам, работали 50k команд.")):
+            with self.subTest(summary=summary):
+                pipeline.set_verdict(self.store, prior, judged(8, title_ru="Данные исследования",
+                                                              summary_ru=summary))
+                self.collect("metr", ("Agent alignment", f"https://metr.org/{number}", iso(22), quote))
+                row, = self.store.pending()
+                pipeline.set_verdict(self.store, row["nid"], judged(
+                    6, review_only=True, excerpts=[quote], profile_tag=self.editor.profile_tag))
+                recent = pipeline.recent_sent(self.store, CFG)
+                answer = {"duplicate_of": 1 + [e["nid"] for e in recent].index(general)}
+                with patch.object(self.editor, "_chat", return_value=(json.dumps(answer), 1, 1)):
+                    pipeline.check_repeats(self.store, SOURCES, CFG, self.editor)
+                self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
+                self.store.mark(row["nid"], "duplicate")
+
+    def test_upgrade_preserves_a_repeat_of_the_same_article(self):
+        self.store.kv_set("author_fact_repeats_v1", 1)
+        prior = self.add("Report on cheating", verdict=judged(8, title_ru="Агенты скрывали ошибки"))
+        self.send(prior)
+        quote = "On average, 8,200 active agents worked per hour across our teams."
+        nid = self.store.add_item(dict(uid="author", source="metr", source_group="research",
+                                       title="Agent activity", summary=quote, published=iso(2),
+                                       url=self.store.item(prior)["url"] + "?utm_source=feed",
+                                       extra={"author_article": True}))
+        pipeline.set_verdict(self.store, nid, judged(
+            6, review_only=True, excerpts=[quote], profile_tag=self.editor.profile_tag))
+        pipeline.save_repeat_state(self.store, nid, self.store.last_send_id(), prior)
+        self.store.mark(nid, "duplicate")
+        with patch.object(self.editor, "_chat", return_value=('{"duplicate_of":null}', 1, 1)):
+            self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), 0)
+        self.assertEqual(self.store.item(nid)["status"], "duplicate")
+
+    def test_activity_repeat_reopens_once_after_the_previous_upgrade(self):
+        self.store.kv_set("author_fact_repeats_v1", 1)
+        prior = self.add("Report on cheating", verdict=judged(8, title_ru="Агенты скрывали ошибки"))
+        self.send(prior)
+        usage = "On average, 8,200 active agents worked per hour across our teams."
+        plans = "Our first project took 7 weeks, then the next took 3 weeks."
+        self.collect("metr", ("Agent activity", "https://metr.org/a", iso(23), usage),
+                     ("Team projects", "https://metr.org/b", iso(24), plans))
+        for row in self.store.pending():
+            nid = row["nid"]
+            pipeline.set_verdict(self.store, nid, judged(
+                6, review_only=True, excerpts=[row["summary"]], profile_tag=self.editor.profile_tag))
+            pipeline.save_repeat_state(self.store, nid, self.store.last_send_id(), prior)
+            self.store.mark(nid, "duplicate")
+        answers = [('{"duplicate_of":999}', 1, 1), ('{"duplicate_of":1}', 1, 1)]
+        with patch.object(self.editor, "_chat", side_effect=answers):
+            for limit in (0, 1):
+                self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor, limit=limit), limit)
+                self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, digest=True))
+            self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), 1)
+            self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), 0)
+        selected, = pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True)
+        self.assertEqual(selected[2]["summary"], usage)
+
     def test_old_author_repeat_retries_after_failure_and_stays_blocked_if_same(self):
         quote = "On average, 8,200 active agents worked per hour across our teams."
         self.collect("metr", ("Agent activity", "https://metr.org/a", iso(23), quote),

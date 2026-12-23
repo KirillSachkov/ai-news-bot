@@ -785,19 +785,21 @@ def distinct_activity(row, verdict, matched, recent):
         angles = [text for _, text, _ in render.article_angles(prior, sent)]
         evidence = render.article_excerpts(prior, sent) if entry["article"] else []
         text = " ".join([entry["title"], copy[0], *copy[1], *angles, *evidence]).lower()
-        participants = re.search(r"команд|групп|ансамбл|агент|team|group|ensemble|agent", text)
+        participants = re.search(r"команд|групп|коллектив|ансамбл|агент|team|group|collective|ensemble|agent", text)
         period = re.search(r"\b(?:ежечас|ежеднев|еженедел|почас|hourly|daily|weekly)|"
-                           r"\b(?:в|за|кажд\w*|per|each|every|any given) (?:час|день|сутки|неделю|hour|day|week)\b|"
+                           r"\b(?:в|за|на|кажд\w*|per|each|every|any given) "
+                           r"(?:(?:один|одну|1|one) )?(?:час|день|сутки|неделю|hour|day|week)\b|"
                            r"/(?:ч|час|день|сутки|неделю|h|hr|hour|day|week)\b", text)
-        scale = re.search(r"тыс\b|тысяч|thousand|миллион|million|млн|\d\s*[kкmм]\b",
-                          re.sub(r"[$€£]\s*[\d.,]+\s*(?:млн|million|m|k)\b", "", text))
+        quantities = re.sub(r"[$€£]\s*[\d.,]+\s*(?:млн|million|m|k)\b", "", text)
+        scale = re.search(r"(?:тыс\b|тысяч\w*|thousands?|миллион\w*|millions?|млн|\d\s*[kкmм])"
+                          r"\b(?!\s+(?:токен|параметр|token|parameter))", quantities)
         activity = re.search(r"\b(?:активн|activ)", text)
         if entry is matched and (period or scale or activity
                                  or re.search(r"\d|\b(?:час|hour|день|сутки|недел|day|week)", text)):
             return False
-        if (participants and (period or scale or activity)) or (period and scale):
+        if (participants and (period or scale or activity)) or (scale and (period or activity)):
             return False
-        if not (participants or period):
+        if not (participants or period or activity):
             continue
         for number in re.findall(r"\d{1,3}(?:[\s,.]\d{3})+\b|\d{4,}", text):
             value = re.sub(r"\D", "", number)

@@ -381,7 +381,7 @@ class Authors(StoreCase):
 
     def test_another_sent_measurement_keeps_a_repeat_even_when_editor_points_elsewhere(self):
         quote = "On average, 50,000 active teams worked per hour across our projects."
-        prior = self.add("Study of agents")
+        prior = self.add("Study results")
         self.send(prior)
         general = self.add("Agent evaluation", verdict=judged(8, title_ru="Оценка работы агентов"))
         self.send(general)
@@ -393,6 +393,9 @@ class Authors(StoreCase):
                 "Было задействовано 0,05 млн команд.",
                 "В отчёте указаны 50 K групп агентов.",
                 "В среднем за час активны команды агентов.",
+                "В среднем на один час приходилось 50 000 активных коллективов.",
+                "Среднее число активных участников составило около 49 000.",
+                "На один час приходилось около 50 000 объединений.",
                 "В отчёте указаны 50 000 групп.",
                 "По оценкам, работали 50k команд.")):
             with self.subTest(summary=summary):

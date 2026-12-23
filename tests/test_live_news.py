@@ -15,6 +15,25 @@ class MonthlyBudget(StoreCase):
         with patch.dict(os.environ, {"AITUNNEL_API_KEY": "test", "LLM_PROVIDER": "aitunnel"}, clear=True):
             return llm.configured_editor(self.store, "", {"editor_monthly_rub": 300, **settings})
 
+    def test_monthly_pacing_uses_previous_charges_and_keeps_urgent_reserve(self):
+        editor = self.editor(editor_daily_calls=500, editor_monthly_rub=31,
+                             editor_pacing_burst=1, editor_schedule_reserve=2)
+        db = self.store.db
+        with db:
+            for _ in range(10):
+                attempt = db.execute("INSERT INTO editor_requests(day,tokens) VALUES ('2026-12-01',1000)")
+                db.execute("INSERT INTO editor_charges VALUES (?,0.1)", (attempt.lastrowid,))
+        # 30 rubles left for 30 days at ten calls per ruble.
+        with patch.object(llm, "_now", return_value=datetime(2026, 12, 2, 12, tzinfo=timezone.utc)):
+            for _ in range(6):
+                editor.reserve_request([])
+            with self.assertRaises(llm.LLMError):
+                editor.reserve_request([])
+            editor.reserve_request([], schedule_priority=True)
+        with patch.object(llm, "_now", return_value=datetime(2027, 1, 1, 12, tzinfo=timezone.utc)):
+            for _ in range(10):
+                editor.reserve_request([])
+
     def test_old_reported_cost_and_unknown_attempt_both_consume_monthly_allowance(self):
         editor = self.editor()
         with patch.object(llm, "_now", return_value=datetime(2026, 11, 30, 18, tzinfo=timezone.utc)):

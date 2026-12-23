@@ -150,10 +150,36 @@ def article_copy(item, verdict=None):
             or len(paragraphs) > 2 or any(len(p) > 700 or p.strip('«». ').casefold() == title.strip(". ").casefold()
                                          for p in paragraphs)):
         return None
+    if (item.get("extra") or {}).get("author_article"):
+        excerpts = article_excerpts(item, verdict)
+        if not excerpts or not figures(" ".join([title, *paragraphs])) <= figures(" ".join(excerpts), original=True):
+            return None
     return title, paragraphs
 
 
+def article_excerpts(item, verdict):
+    raw = verdict.get("excerpts")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 3:
+        return []
+    source = " ".join((item.get("summary") or "").split())
+    excerpts = []
+    for value in raw:
+        quote = " ".join(value.split()) if isinstance(value, str) else ""
+        if not 8 <= len(quote) <= 300 or quote not in source:
+            return []
+        excerpts.append(quote)
+    return excerpts
+
+
 ANGLE_TYPES = {"measurement":"Измерение", "opinion":"Мнение", "experience":"Опыт"}
+
+
+def figures(text, original=False):
+    # English thousands separators and Russian narrow spaces represent the same count.
+    if original:
+        text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    text = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", text)
+    return {n.replace(",", ".").replace(" ", "") for n in re.findall(r"\d+(?:[.,]\d+)?(?: *%)?", text)}
 
 
 def article_angles(item, verdict):
@@ -164,8 +190,6 @@ def article_angles(item, verdict):
         return []
     source = " ".join((item.get("summary") or "").split())
     angles, seen = [], set()
-    def figures(text):
-        return set(re.findall(r"\d+(?:[.,]\d+)?", text.replace(",", ".")))
     used = figures(str(verdict.get("summary_ru")) + " " + str(verdict.get("title_ru")))
     for entry in raw:
         if not isinstance(entry, dict):
@@ -181,7 +205,7 @@ def article_angles(item, verdict):
                 or evidence in seen or text in seen or text in str(verdict.get("summary_ru"))):
             continue
         numbers = figures(text)
-        if numbers and numbers <= used:
+        if numbers and (numbers <= used or not numbers <= figures(evidence, original=True)):
             continue
         used.update(numbers)
         seen.update((text, evidence))
@@ -205,7 +229,7 @@ def item_card(item, verdict=None, breaking=False, draft=False):
     if (item.get("extra") or {}).get("author_article"):
         link += " · " + esc((item.get("published") or "")[:10])
     if draft:
-        hook = (verdict or {}).get("hook_ru")
+        hook = None if (item.get("extra") or {}).get("author_article") else (verdict or {}).get("hook_ru")
         if (isinstance(hook, str) and hook.endswith("?") and len(hook) <= 140 and russian_prose(hook)
                 and not _PRIVATE.search(hook) and not _CLAIM.search(hook) and not uncertain_event(item)
                 and not re.search(r"\d", hook)):
@@ -223,12 +247,32 @@ def draft_button(nid):
     return {"text":"Черновик", "callback_data":"draft|%d" % nid}
 
 
-def feedback_keyboard(nid, rated=False):
+def facts_card(item, verdict):
+    if not (item.get("extra") or {}).get("author_article") or not article_copy(item, verdict):
+        return ""
+    link = source_link(item.get("url"))
+    if not link:
+        return ""
+    lines = ["<b>Фрагменты первоисточника</b>", link + " · " + esc((item.get("published") or "")[:10])]
+    lines.extend("«" + esc(q) + "»" for q in article_excerpts(item, verdict))
+    for label, text, quote in article_angles(item, verdict):
+        lines.extend([label + " · " + esc(text), "«" + esc(quote) + "»"])
+    return "\n\n".join(lines)
+
+
+def article_buttons(item):
+    buttons = [draft_button(item["nid"])]
+    if (item.get("extra") or {}).get("author_article"):
+        buttons.append({"text":"Факты", "callback_data":"facts|%d" % item["nid"]})
+    return buttons
+
+
+def feedback_keyboard(nid, rated=False, item=None):
     votes = [
         {"text": label, "callback_data": "fb|%s|%s" % (code, nid)}
         for code, label in (("g", "👍 Полезно"), ("b", "👎 Мимо"), ("k", "Уже знал"))
     ]
-    return {"inline_keyboard": ([] if rated else [votes]) + [[save_button(nid), draft_button(nid)]]}
+    return {"inline_keyboard": ([] if rated else [votes]) + [[save_button(nid), *article_buttons(item or {"nid":nid})]]}
 
 
 def remaining_keyboard(markup, nid):

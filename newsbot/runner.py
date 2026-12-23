@@ -73,6 +73,7 @@ class Runner:
         self.next_fetch = 0.0
         self.next_fast = 0.0
         self._wake = threading.Event()
+        self._next_prune = 0
         self._next_evening = 0
         self._digest_requested = threading.Event()
         self._digest_busy = False
@@ -223,7 +224,12 @@ class Runner:
                 self.store.finish_digest(False, discard="stale")
                 continue
             kind = json.loads(self.store.kv_get("digest_inflight")).get("kind", "digest")
-            if preferences.priority(preferences.rules(self.store), row) == "digest":
+            mode = preferences.priority(preferences.rules(self.store), row)
+            if ((kind in ("breaking", "news", "idea") and mode == "digest")
+                    or (kind == "breaking" and mode in ("less", "normal"))):
+                self.store.finish_digest(False, discard="pending")
+                continue
+            if mode == "digest":
                 silent = True
             if kind == "news" and not self.cfg.get("ordinary_sound"):
                 silent = True
@@ -243,7 +249,7 @@ class Runner:
                 continue
             try:
                 self.tg.send_message(self.chat_id, text,
-                    keyboard=render.feedback_keyboard(row["nid"]), silent=silent)
+                    keyboard=render.feedback_keyboard(row["nid"], item=row), silent=silent)
             except InvalidCard as exc:
                 self.store.finish_digest(False, discard="rejected")
                 self.log("invalid digest card nid=%s: %s" % (row["nid"], exc))
@@ -282,7 +288,7 @@ class Runner:
             line = "<b>" + number + render.esc(title) + "</b>"
             if detail:
                 line += "\n" + render.esc(detail)
-            button = [render.save_button(row["nid"], number), render.draft_button(row["nid"])]
+            button = [render.save_button(row["nid"], number), *render.article_buttons(row)]
             if len(link) > 400:
                 button.append({"text":"Источник", "url":row["url"]})
             else:
@@ -315,6 +321,9 @@ class Runner:
         self.store.finish_digest(True)
 
     def weekly_report(self):
+        if time.monotonic() >= self._next_prune:
+            comparison.prune(self.store)
+            self._next_prune = time.monotonic() + 900
         if (not self.chat_id or not comparison.channels(self.cfg) or self.is_paused()
                 or not self.store.kv_get("bootstrap_done") or not self.store.kv_get("comparison_updated")
                 or not self.cfg.get("weekly_report", True)):
@@ -518,15 +527,11 @@ class Runner:
                     [("Пауза", "/pause"), ("Тишина 2 ч", "/mute 2"), ("8 ч", "/mute 8")]]
             for key, (label, low, high) in limits.items():
                 current = self.cfg.get(key, low)
-                if key == "weekly_report":
+                if key in ("weekly_report", "learning"):
                     current = int(self.cfg.get(key, True))
-                    rows.append([("Отключить недельный отчёт" if current else "Включить недельный отчёт",
-                                  "/settings weekly_report %d" % (1-current))])
-                    continue
-                if key == "learning":
-                    current = int(self.cfg.get(key, True))
-                    rows.append([("Отключить обучение" if current else "Включить обучение",
-                                  "/settings learning %d" % (1-current))])
+                    action = "Отключить" if current else "Включить"
+                    name = "недельный отчёт" if key == "weekly_report" else "обучение"
+                    rows.append([(action + " " + name, "/settings %s %d" % (key, 1-current))])
                     continue
                 lines.append("%s · %s" % (label, current if high > 1 else "да" if current else "нет"))
                 if key == "ordinary_sound":
@@ -555,7 +560,7 @@ class Runner:
                 self.tg.send_message(chat_id, "Пока нет готовых постов в истории.")
             for row, article in articles:
                 if article:
-                    keyboard = render.feedback_keyboard(row["nid"], rated=bool(row.get("feedback")))
+                    keyboard = render.feedback_keyboard(row["nid"], item=row, rated=bool(row.get("feedback")))
                     self.tg.send_message(chat_id, article, keyboard=keyboard)
         elif command == "/digest":
             if self._digest_busy:
@@ -609,15 +614,21 @@ class Runner:
             saved = (existing and existing[-1]["text"] == rule) or preferences.save(self.store, rule)
             self.tg.answer_callback(callback_id, rule + " · /undo для отмены" if saved else "Нет места для правила")
             return
-        draft = re.fullmatch(r"draft[|]([1-9][0-9]{0,17})", data)
-        if draft:
-            nid = int(draft.group(1))
+        action = re.fullmatch(r"(draft|facts)[|]([1-9][0-9]{0,17})", data)
+        if action:
+            nid = int(action.group(2))
             row = self.store.item(nid)
             pipeline.ensure_verdict_table(self.store)
             verdict = pipeline.get_verdict(self.store, nid)
             if (not row or not reader.visible(row, self.cfg, reader.blocked_sources(self.sources, self.cfg))
                     or (row["status"] != "sent" and (verdict or {}).get("verdict") != "send")):
                 self.tg.answer_callback(callback_id, "Нет готового текста")
+                return
+            if action.group(1) == "facts":
+                facts = render.facts_card(row, verdict)
+                self.tg.answer_callback(callback_id, "Факты" if facts else "Нет фрагментов")
+                for part in render.message_parts(facts):
+                    self.tg.send_message(chat_id, part, silent=True)
                 return
             post = render.item_card(row, verdict, draft=True)
             self.tg.answer_callback(callback_id, "Черновик только для тебя" if post else "Нет готового текста")

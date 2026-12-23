@@ -41,6 +41,18 @@ def classify(text):
     return [root for root, terms in preferences.TOPICS.items() if any(term in text for term in terms)]
 
 
+def week_start():
+    return (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+
+
+def prune(store):
+    start = week_start()
+    with store.db:
+        store.db.execute("DELETE FROM comparison_links WHERE stamp < ?", (start,))
+        store.db.execute("DELETE FROM comparison_checkpoint WHERE stamp < ?", (start,))
+        store.db.execute("DELETE FROM comparison_topics WHERE stamp < ?", (start,))
+
+
 def record(store, channel, post, stamp, urls, kind, topics=()):
     with store.db:
         store.db.executemany("INSERT OR IGNORE INTO comparison_links VALUES (?,?,?,?,?)",
@@ -62,7 +74,7 @@ def diagnosis(store, row):
         return "в ленте нет этой ссылки"
     if row["sent_at"]:
         return "отправлено " + row["sent_at"][:16].replace("T", " ") + " UTC"
-    if row["ready_at"]:
+    if row["status"] == "pending" and row["ready_at"]:
         return "готово, доставки нет – проверь паузу и лимиты"
     stages = {"stale":"истёк срок публикации", "expired":"истекло ожидание",
               "duplicate":"отмечено повтором", "digest_sending":"ждёт подтверждения доставки",
@@ -79,6 +91,7 @@ def diagnosis(store, row):
 
 
 def forwarded(store, message, cfg):
+    prune(store)
     origin = message.get("forward_origin") or {}
     chat = origin.get("chat") or message.get("forward_from_chat") or {}
     channel = handle(chat.get("username"))
@@ -99,7 +112,9 @@ def forwarded(store, message, cfg):
         return "Для разбора пришли прямую ссылку на первоисточник.", []
     if stamp and channel and isinstance(number, int) and not known_post:
         kind = "own" if channel == handle(cfg.get("owner_channel")) else "forward"
-        record(store, channel, number, datetime.fromtimestamp(stamp, timezone.utc).isoformat(), urls, kind)
+        published = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+        if week_start() <= published <= utc_now():
+            record(store, channel, number, published, urls, kind)
     lines = ["<b>Сверка с лентой</b>"]
     titles = []
     for url in urls:
@@ -139,7 +154,7 @@ def topic_report(store, start):
 
 
 def report(store):
-    start = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+    start = week_start()
     rows = store.db.execute("""SELECT * FROM comparison_links WHERE stamp BETWEEN ? AND ?
                                ORDER BY stamp""", (start, utc_now()))
     first, own, posts = {}, {}, set()
@@ -209,10 +224,12 @@ def poll(store, cfg, stop=None):
     """Read recent public previews, backfilling up to seven days on first visit."""
     from html import unescape
     from . import http, feeds
-    start = (datetime.now(timezone.utc)-timedelta(days=7)).isoformat(timespec="seconds")
+    start = week_start()
     failures = []
     for name, kind in channels(cfg).items():
-        known = store.db.execute("SELECT max(post) FROM comparison_links WHERE channel=?", (name,)).fetchone()[0]
+        known = store.db.execute("SELECT post FROM comparison_checkpoint WHERE channel=? AND stamp>=?",
+                                 (name, start)).fetchone()
+        newest = None
         before = None
         try:
             for _ in range(5):
@@ -235,6 +252,7 @@ def poll(store, cfg, stop=None):
                     if stamp < start:
                         older = True
                         continue
+                    newest = max(newest or (0, ""), (int(number), stamp))
                     body = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', rest, re.S)
                     hrefs = re.findall(r'href="([^"]+)"', body[1]) if body else []
                     topics = classify(feeds.strip_html(body[1])) if body else []
@@ -243,18 +261,19 @@ def poll(store, cfg, stop=None):
                     if not before:
                         raise ValueError("empty preview")
                     break
-                if older or (known and min(ids) <= known) or len(ids) < 10 or before == min(ids):
+                if older or (known and min(ids) <= known[0]) or len(ids) < 10 or before == min(ids):
                     break
                 before = min(ids)
                 if stop and stop.wait(1):
                     return
+            if newest:
+                with store.db:
+                    store.db.execute("INSERT OR REPLACE INTO comparison_checkpoint VALUES (?,?,?)",
+                                     (name, *newest))
         except (ValueError, OSError, OverflowError):
             failures.append(name)
         if stop and stop.wait(1):
             return
-    with store.db:
-        store.db.execute("DELETE FROM comparison_links WHERE stamp < ?", (start,))
-        store.db.execute("DELETE FROM comparison_topics WHERE stamp < ?", (start,))
     store.kv_set("comparison_failures", ", ".join(failures))
     store.kv_set("comparison_updated", utc_now())
 

@@ -42,7 +42,8 @@ class Authors(StoreCase):
                  "Early context. "*800 + "Claude Code roadmaps took 4-6 months, then 2-3 months, then one month.")
         self.collect("boris_cherny", entry)
         verdict = judged(10, title_ru="Борис Черный рассказал о планах команды",
-                         summary_ru="По его словам, на последний план ушёл месяц.")
+                         summary_ru="По его словам, на последний план ушёл месяц.",
+                         excerpts=["roadmaps took 4-6 months, then 2-3 months, then one month."])
         with patch.object(self.editor, "_chat", return_value=(json.dumps(verdict), 1, 1)) as chat:
             pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
         self.assertIn("4-6 months", chat.call_args.args[0][-1]["content"])
@@ -63,7 +64,7 @@ class Authors(StoreCase):
         other = dict(kind="opinion", evidence="Simulated tests have limitations.",
                      text="Авторы указывают на ограничения симуляции.")
         verdict = judged(9, title_ru="Проверка агентов в лаборатории", summary_ru="Команда изучила систему контроля.",
-                         angles=[angle, angle, dict(other, evidence="fabricated"), other])
+                         excerpts=[body], angles=[angle, angle, dict(other, evidence="fabricated"), other])
         with patch.object(self.editor, "_chat", return_value=(json.dumps(verdict), 1, 1)):
             pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
         self.assertEqual(self.runner.maybe_deliver(), 1)
@@ -80,7 +81,7 @@ class Authors(StoreCase):
             self.add(title)
         self.collect("metr", ("Agent assessment", "https://metr.org/a", iso(28),
                               "Experiments on oversight. "*30))
-        answer = judged(8, title_ru="Проверка работы агентов", summary_ru="Исследователи провели проверку.")
+        answer = judged(8, excerpts=["Experiments on oversight."], title_ru="Проверка работы агентов", summary_ru="Исследователи провели проверку.")
         with patch.object(self.editor, "_chat", return_value=(json.dumps(answer), 1, 1)) as chat:
             pipeline.rerank_pending(self.store, SOURCES, dict(CFG, llm_fast_max_per_cycle=1), self.editor, fast=True)
         self.assertIn("https://metr.org/a", chat.call_args.args[0][-1]["content"])
@@ -170,3 +171,46 @@ class Authors(StoreCase):
         self.assertNotIn("Сколько агентов", render.item_card(item, verdict))
         self.assertIn("https://example.com/a", post)
         self.assertNotIn("Источник ·", post)
+
+    def test_reserved_breaking_respects_changed_mode_after_restart(self):
+        nid = self.add("Claude agents", verdict=judged(10, title_ru="Проверка работы агентов",
+                                                       summary_ru="Исследователи провели проверку."))
+        for mode in ("тихо", "обычно"):
+            self.store.reserve_digest([self.store.item(nid)], kind="breaking")
+            self.runner.handle_message({"chat":{"id":1}, "text":"Агенты " + mode})
+            restarted = Runner(self.tg, self.store, SOURCES, CFG, verbose=False)
+            self.assertEqual(restarted.send_reserved(), 0)
+            self.assertEqual(self.store.item(nid)["status"], "pending")
+
+    def test_measurement_requires_numbers_from_its_own_excerpt(self):
+        item = {"extra":{"author_article":True}, "summary":"We observed 10 active agents. Total agents: 500."}
+        angle = dict(kind="measurement", evidence="We observed 10 active agents.",
+                     text="Исследователи наблюдали 500 активных агентов.")
+        self.assertFalse(render.article_angles(item, {"angles":[angle]}))
+        angle["text"] = "Исследователи наблюдали 10 активных агентов."
+        self.assertEqual(len(render.article_angles(item, {"angles":[angle]})), 1)
+
+    def test_author_draft_keeps_attribution_and_has_separate_original_excerpts(self):
+        quote = "We observed 50,000 active agents per hour on average."
+        self.collect("metr", ("Agent activity", "https://metr.org/a", iso(), quote))
+        row, = self.store.pending()
+        verdict = judged(9, title_ru="Исследователи измерили активность агентов",
+                         hook_ru="Если команды заменяют людей, что дальше?",
+                         summary_ru="По оценке авторов, в среднем за час работали 50 000 агентов.",
+                         excerpts=[quote])
+        for bad in ([], ["We observed 50,000 active agents yesterday."], ["active agents per hour"]):
+            self.assertFalse(render.item_card(row, dict(verdict, excerpts=bad), draft=True))
+        with patch.object(self.editor, "_chat", return_value=(json.dumps(verdict), 1, 1)) as chat:
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.assertIn("excerpts", chat.call_args.args[0][0]["content"])
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        _, card, opts = self.tg.messages[-1]
+        self.assertNotIn(quote, card)
+        buttons = {b["text"]:b["callback_data"] for line in opts["keyboard"]["inline_keyboard"] for b in line}
+        for label in ("Черновик", "Факты"):
+            self.runner.handle_callback({"data":buttons[label], "id":"a", "message":{"chat":{"id":1}}})
+        draft, facts = [m[1] for m in self.tg.messages[-2:]]
+        self.assertTrue(draft.startswith(verdict["title_ru"]))
+        self.assertNotIn(quote, draft)
+        self.assertIn(quote, facts)
+        self.assertIn(row["url"], facts)

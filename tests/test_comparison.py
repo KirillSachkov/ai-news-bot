@@ -134,3 +134,42 @@ class Comparison(StoreCase):
         for _, body, _ in self.tg.messages:
             self.assertLessEqual(len(body.encode("utf-16-le")), 8192)
             self.assertEqual(body.count("<a "), body.count("</a>"))
+
+    def test_ready_timestamp_does_not_hide_final_status(self):
+        nid = self.add("AI coding agents", verdict=judged(8))
+        self.store.record_ready([self.store.item(nid)])
+        for status, expected in (("expired", "истекло ожидание"), ("duplicate", "повтором"),
+                                 ("digest_sending", "ждёт подтверждения")):
+            self.store.mark(nid, status)
+            self.assertIn(expected, self.message("https://example.com/1"))
+
+    def test_old_forwards_diagnosed_without_retention_when_polling_disabled(self):
+        self.runner.cfg = {}
+        self.add("AI coding agents", status="expired")
+        stamp = int(datetime.now(timezone.utc).timestamp()) - 9 * 86400
+        origin = {"type":"channel", "chat":{"username":"sample"}, "message_id":21, "date":stamp}
+        self.assertIn("истекло ожидание", self.message("https://example.com/1", forward_origin=origin))
+        self.assertIn("Перешли", self.message("https://t.me/sample/21"))
+        with self.store.db:
+            self.store.db.execute("INSERT INTO comparison_links VALUES (?,?,?,?,?)",
+                                  ("sample", 22, iso(170), "https://example.com/1", "forward"))
+        self.runner.weekly_report()
+        self.assertFalse(self.store.db.execute("SELECT * FROM comparison_links").fetchall())
+
+    def test_partial_poll_and_manual_forward_do_not_skip_missing_page(self):
+        from newsbot import comparison
+        cfg = {"comparison_channels":["sample"]}
+        def preview(numbers):
+            posts = [f'<div data-post="sample/{n}"><time datetime="{iso(1)}"></time></div>'
+                     for n in numbers]
+            return http.FetchResult(200, "".join(posts).encode(), {})
+        first = preview(range(11, 21))
+        results = [first, http.FetchResult(429, b"", {}), first, preview([10]), first]
+        with patch.object(http, "fetch", side_effect=results) as fetch:
+            comparison.poll(self.store, cfg)
+            self.assertIn("Не удалось проверить", self.message("/weekly"))
+            comparison.record(self.store, "sample", 21, iso(), ["https://example.org"], "forward")
+            comparison.poll(self.store, cfg)
+            self.assertIn("своего канала 12", self.message("/weekly"))
+            comparison.poll(self.store, cfg)
+            self.assertEqual(fetch.call_count, 5)

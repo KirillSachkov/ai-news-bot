@@ -18,6 +18,7 @@ with no API key the bot still works, using the heuristic score alone.
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import math
@@ -84,8 +85,9 @@ SYSTEM_PROMPT = """Ты — редактор личной ленты Кирил�
 AUTHOR_BRIEF = """
 Сейчас оцениваешь первичный авторский материал в окне 48 часов. Ценность – самостоятельный факт внутри статьи.
 Личный рассказ участника разработки о том, как менялись сроки выполнения планов его команды, с конкретными сроками и последовательностью – отправляй с оценкой 8–9 даже без релиза, внешнего подтверждения и при философском заголовке. Передай весь ряд сроков и горизонт планирования, укажи автора и команду. Если сопоставимость объёма задач неизвестна, не выводи коэффициент роста производительности.
-В исследованиях агентов в первую очередь ищи данные о работе настоящих команд, количестве активных групп в час, составе типичной группы и времени между сообщениями человека. При наличии таких замеров вынеси их в заголовок и текст с периодом, единицами и границами наблюдения. Медиана, среднее, процентиль – разные величины. Экспериментальные тесты безопасности – отдельный ракурс. В заголовке и тексте сохраняй конкретную модель и условия теста. Не обобщай на все модели, пользователей и реальное поведение.
-Пиши лаконично, один главный факт в заголовке, два-три предложения в тексте. Сохраняй оговорки и исходный горизонт планирования, например полугодовой. Отказ от долгосрочных планов нельзя называть отказом от планирования. Не додумывай причины и намерения. В angles добавляй только факты, которых нет в заголовке и основном тексте. Лучше пустой список, чем повтор.
+Выбери одно наблюдение. В исследовании работы агентов приоритет у замеров реального использования. В title_ru назови, кто что измерил или рассказал. В summary_ru дай два-три коротких предложения простым русским языком, до 450 знаков. Укажи период, выборку, единицы и важную оговорку. Назови объект замера точно. Сумма по всем группам не характеризует отдельную группу. Не путай медиану со средним, активность за час с одновременной работой, интервал между сообщениями с непрерывной работой.
+Не смешивай наблюдение и эксперимент даже в разных абзацах. Если пишешь о реальном использовании, эксперимент допустим только в angles с именем модели, условиями теста и ограничением вывода. Если главный факт экспериментальный, прямо назови тест в заголовке. В angles до двух самостоятельных фактов, каждый целиком подтверждается своей цитатой. Пропусти повторы и догадки.
+Для send добавь в JSON обязательное поле "excerpts" – массив из 1–3 дословных непрерывных фрагментов описания по 8–300 символов на языке оригинала. Вместе они должны подтверждать все утверждения заголовка и текста, включая масштаб, ограничения и каждое число. Не склеивай части цитаты многоточием. Цифрами записывай только то, что в цитате дано цифрами, без пересчёта и сокращения тысяч. Сохраняй знак процента. Оценку атрибутируй автору в самой фразе. Поле hook_ru оставь пустым. Черновик начнётся с заголовка.
 """
 
 USER_TEMPLATE = """Сейчас UTC: {today}
@@ -228,6 +230,20 @@ class DeepSeek:
                                    LEFT JOIN editor_holds h ON h.request=r.id""")
         self.store.db.commit()
 
+    def paced_calls(self, now, month, day):
+        """Estimate today's share using completed UTC days, keeping the hard limits independent."""
+        if self.monthly_rub is None or day == month:
+            return self.daily_calls
+        billed, held, average = self.store.db.execute("""
+            SELECT sum(billed), sum(held), avg(nullif(billed,0))
+              FROM editor_ledger WHERE day>=? AND day<?""", (month, day)).fetchone()
+        if not average:
+            return self.daily_calls
+        days_left = calendar.monthrange(now.year, now.month)[1] - now.day + 1
+        remaining = self.monthly_rub - billed - held / 1e6
+        target = math.ceil(remaining / days_left / average)
+        return min(self.daily_calls, max(self.schedule_reserve + 1, target))
+
     def reserve_request(self, messages, schedule_priority=False):
         # A UTF-8 byte per token bounds ordinary tokenization from above.
         # Keep the reservation for timeouts and crashes: billing is then unknown.
@@ -241,14 +257,14 @@ class DeepSeek:
         now = _now()
         day = now.date().isoformat()
         elapsed_minutes = now.hour * 60 + now.minute
-        available = min(self.daily_calls, self.pacing_burst + self.daily_calls * elapsed_minutes // 1440)
-        if schedule_priority:
-            available = min(self.daily_calls, available + self.schedule_reserve)
-        else:
-            available = min(available, self.daily_calls - self.schedule_reserve)
         month = day[:7] + "-01"
         with self.store.db:
             self.store.db.execute("BEGIN IMMEDIATE")
+            daily = self.paced_calls(now, month, day)
+            paced = self.pacing_burst + daily * elapsed_minutes // 1440
+            available = min(daily - self.schedule_reserve, paced)
+            if schedule_priority:
+                available += self.schedule_reserve
             if self.monthly_rub is not None:
                 balances = self.month_costs(month)
                 if balances["month_cost_rub"] + (balances["month_reserved_rub"] + hold / 1e6) > self.monthly_rub:

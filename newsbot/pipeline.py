@@ -359,28 +359,35 @@ def delivery_candidates(store, cfg):
     return ranked
 
 
-def reopen_author_repeats(store, cfg):
+def reopen_author_repeats(store, cfg, recent):
     """Retire only pre-upgrade repeat decisions on fresh, unsent review cards."""
-    key = "author_fact_repeats_v1"
+    key = "author_activity_repeats_v1"
     if store.kv_get(key):
         return
     with store.db:
         if not store.db.execute("INSERT OR IGNORE INTO kv (k,v) VALUES (?, '1')", (key,)).rowcount:
             return
+        activity_only = not store.db.execute(
+            "INSERT OR IGNORE INTO kv (k,v) VALUES ('author_fact_repeats_v1', '1')").rowcount
         rows = store.db.execute("""
-            SELECT i.nid FROM dedup_checks d JOIN items i ON i.nid=d.nid
+            SELECT i.nid, d.duplicate_of FROM dedup_checks d JOIN items i ON i.nid=d.nid
             LEFT JOIN stories s ON s.story_id=i.story_id
             WHERE d.duplicate_of > 0 AND i.status IN ('duplicate','pending')
               AND i.sent_at IS NULL AND s.sent_nid IS NULL
               AND json_extract(i.extra, '$.author_article') = 1
               AND NOT EXISTS (SELECT 1 FROM sends WHERE nid=i.nid)
         """).fetchall()
+        by_nid = {item["nid"]: item for item in recent}
         for entry in rows:
             nid = entry["nid"]
             row = store.item(nid)
             verdict = get_verdict(store, nid)
             if (verdict and verdict.get("review_only") and not too_old_to_send(row, cfg)
                     and render.article_copy(row, verdict)):
+                if activity_only:
+                    matched = by_nid.get(entry["duplicate_of"])
+                    if not matched or not distinct_activity(row, verdict, matched, recent):
+                        continue
                 store.db.execute("UPDATE dedup_checks SET last_send_id=NULL WHERE nid=?", (nid,))
                 store.db.execute("UPDATE items SET status='pending' WHERE nid=?", (nid,))
 
@@ -396,10 +403,10 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
     if llm is None or not getattr(llm, "enabled", False):
         return 0
     ensure_verdict_table(store)
-    reopen_author_repeats(store, cfg)
     limit = int(cfg.get("llm_repeat_checks_per_cycle", 6)) if limit is None else limit
     references = reference_channels(sources)
     recent = recent_sent(store, cfg)
+    reopen_author_repeats(store, cfg, recent)
     last_id = store.last_send_id()
     min_score = float(cfg.get("min_score", 7.0))
 
@@ -474,6 +481,8 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
                 continue
             if duplicate_index is not None and 0 <= duplicate_index < len(recent):
                 other = recent[duplicate_index]
+                if distinct_activity(row, verdict, other, recent):
+                    other = None
         save_repeat_state(store, row["nid"], last_id, other["nid"] if other else None)
         store.db.execute("DELETE FROM repeat_failures WHERE nid=?", (row["nid"],))
         store.db.commit()
@@ -734,6 +743,71 @@ def collect(store, sources, cfg, verbose=False):
 # stage 2: score + judge
 # --------------------------------------------------------------------------- #
 
+def match_activity_count(quote):
+    unit = r"(?:agents|subagents|teams|ensembles)"
+    return (re.search(r"\b(?:hour|day|week)\b", quote, re.I)
+            and re.search(r"\b(?:average|median)\b", quote, re.I)
+            and re.search(rf"\b(\d[\d,]*) active {unit} (?:worked|ran|were|processed)\b|"
+                          rf"\b(\d[\d,]*) {unit} (?:were|had been) active\b|"
+                          rf"\b{unit} (?:were|had been) active\b.{{0,100}}?(\d[\d,]*) of which "
+                          r"(?:were|had been) active\b", quote, re.I))
+
+
+def measured_activity(row, verdict):
+    """Only unambiguous counts in the thousands or above qualify for reconsideration."""
+    if not render.original_only(verdict) or verdict.get("score") != 6:
+        return None
+    quotes = render.article_excerpts(row, verdict)
+    match = len(quotes) == 1 and match_activity_count(quotes[0])
+    if not match:
+        return None
+    count = next(n for n in match.groups() if n)
+    if not re.fullmatch(r"[1-9]\d{3,8}|[1-9]\d{0,2}(?:,\d{3}){1,2}", count):
+        return None
+    # Ordinal dates such as November 13th are not competing quantities.
+    if re.findall(r"\b\d(?:[\d,]*\d)?\b", quotes[0]) != [count]:
+        return None
+    return int(count.replace(",", ""))
+
+
+def distinct_activity(row, verdict, matched, recent):
+    """Only override a general report when no delivered copy suggests the same activity."""
+    count = measured_activity(row, verdict)
+    if not count:
+        return False
+    url = canonical_url(row.get("url"))
+    for entry in recent:
+        prior, sent = entry["card"]
+        copy = render.article_copy(prior, sent)
+        link = canonical_url(prior.get("url"))
+        if not copy or not link or not url or url == link:
+            return False
+        angles = [text for _, text, _ in render.article_angles(prior, sent)]
+        evidence = render.article_excerpts(prior, sent) if entry["article"] else []
+        text = " ".join([entry["title"], copy[0], *copy[1], *angles, *evidence]).lower()
+        participants = re.search(r"команд|групп|коллектив|ансамбл|агент|team|group|collective|ensemble|agent", text)
+        period = re.search(r"\b(?:ежечас|ежеднев|еженедел|почас|hourly|daily|weekly)|"
+                           r"\b(?:в|за|на|кажд\w*|per|each|every|any given) "
+                           r"(?:(?:один|одну|1|one) )?(?:час|день|сутки|неделю|hour|day|week)\b|"
+                           r"/(?:ч|час|день|сутки|неделю|h|hr|hour|day|week)\b", text)
+        quantities = re.sub(r"[$€£]\s*[\d.,]+\s*(?:млн|million|m|k)\b", "", text)
+        scale = re.search(r"(?:тыс\b|тысяч\w*|thousands?|миллион\w*|millions?|млн|\d\s*[kкmм])"
+                          r"\b(?!\s+(?:токен|параметр|token|parameter))", quantities)
+        activity = re.search(r"\b(?:активн|activ)", text)
+        if entry is matched and (period or scale or activity
+                                 or re.search(r"\d|\b(?:час|hour|день|сутки|недел|day|week)", text)):
+            return False
+        if (participants and (period or scale or activity)) or (scale and (period or activity)):
+            return False
+        if not (participants or period or activity):
+            continue
+        for number in re.findall(r"\d{1,3}(?:[\s,.]\d{3})+\b|\d{4,}", text):
+            value = re.sub(r"\D", "", number)
+            if len(value) > 9 or abs(int(value) - count) <= count * .2:
+                return False
+    return True
+
+
 def measured_lead(row, verdict):
     """Offer one intact observation for review, preserving the editor's skip and score."""
     noise = re.compile(r"funding|raises? \$|valuation|investment|vulnerabilit|cve-|scanner|benchmark|"
@@ -742,18 +816,12 @@ def measured_lead(row, verdict):
     if (verdict.get("score") != 6 or not (row.get("extra") or {}).get("author_article")
             or noise.search(row["title"])):
         return verdict
-    unit = r"(?:agents|subagents|teams|ensembles)"
     duration = r"\d+(?:[-–]\d+)? (?:days?|weeks?|months?)\b"
     for quote in re.split(r"(?<=[.!?])\s+", " ".join((row.get("summary") or "").split())):
         if (not 40 <= len(quote) <= 300 or not quote.endswith(".")
                 or noise.search(quote) or re.search(r"https?://", quote, re.I)):
             continue
-        usage = (re.search(r"\b(?:hour|day|week)\b", quote, re.I)
-                 and re.search(r"\b(?:average|median)\b", quote, re.I)
-                 and re.search(rf"\b\d[\d,]* active {unit} (?:worked|ran|were|processed)\b|"
-                               rf"\b\d[\d,]* {unit} (?:were|had been) active\b|"
-                               rf"\b{unit} (?:were|had been) active\b.{{0,100}}\d[\d,]* of which "
-                               r"(?:were|had been) active\b", quote, re.I))
+        usage = match_activity_count(quote)
         plans = re.search(rf"\bour first (?:roadmap|plan|project) took {duration}.{{0,50}}"
                           rf"\bthe (?:next|second|one after)(?: (?:roadmap|plan|project))? took {duration}",
                           quote, re.I)

@@ -125,11 +125,11 @@ CI, merge and deployment. A worker completion message or a closed Issue alone do
 
 Common procedures are copies installed from Kirill's private skill library in Home (`skills/skills.json`):
 `code-review`, `codebase-design`, `diagnosing-bugs`, `implement`, `implement-spec`, `prototype` and `tdd`
-from [Agent Kit](https://github.com/KirillSachkov/agent-kit). Each folder carries its license.
-Leave the copies unchanged: change the procedure in Agent Kit, then run the library's `sync`.
+from [Matt Pocock](https://github.com/mattpocock/skills). Each folder carries its license.
+Leave the copies unchanged: review upstream changes with `update`, then run the library's `sync`.
 Runtime discovery needs only this repository.
 
-The local `classify-change` folder has no counterpart in this Agent Kit version. It remains a
+The local `classify-change` folder has no counterpart in the shared set. It remains a
 project-owned procedure, byte-for-byte preserved under [its legacy identity record](../.agents/skills/lock.json).
 That record covers only this folder. Classification remains deferred under [WORKFLOW.md](../WORKFLOW.md).
 Read [classification setup](agents/classification-setup.md) when reassessing that choice;

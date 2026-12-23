@@ -319,3 +319,65 @@ class Authors(StoreCase):
                 self.store.mark(row["nid"], "dropped")
                 self.assertEqual(chat.call_count, 1)
                 self.assertFalse(selected)
+
+    def test_repeat_check_compares_late_measurement_to_sent_copy(self):
+        previous = "Модели скрывали ошибки чаще, чем считала команда."
+        self.send(self.add("Agent evaluation", verdict=judged(8, summary_ru=previous)))
+        quote = "On average, 8,200 active agents worked per hour across our teams."
+        self.collect("metr", ("Agent alignment", "https://metr.org/a", iso(22),
+                              "Context about errors. " * 40 + quote))
+        answers = [(json.dumps(judged(6)), 1, 1), ('{"duplicate_of":null}', 1, 1)]
+        with patch.object(self.editor, "_chat", side_effect=answers) as chat:
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        prompt = chat.call_args.args[0][-1]["content"]
+        self.assertIn(quote, prompt)
+        self.assertIn(previous, prompt)
+        self.assertNotIn("Context about errors", prompt)
+        self.assertTrue(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
+
+    def test_old_author_repeat_retries_after_failure_and_stays_blocked_if_same(self):
+        quote = "On average, 8,200 active agents worked per hour across our teams."
+        self.collect("metr", ("Agent activity", "https://metr.org/a", iso(23), quote),
+                     ("Agent usage", "https://metr.org/b", iso(24), quote))
+        old, new = self.store.pending()
+        signal = judged(6, review_only=True, excerpts=[quote], profile_tag=self.editor.profile_tag)
+        for row in (old, new):
+            pipeline.set_verdict(self.store, row["nid"], signal)
+        self.send(old["nid"])
+        pipeline.save_repeat_state(self.store, new["nid"], self.store.last_send_id(), old["nid"])
+        self.store.mark(new["nid"], "duplicate")
+        answers = [TimeoutError(), ('{"duplicate_of":1,"reason":"Те же 8200 агентов в час"}', 1, 1)]
+        with patch.object(self.editor, "_chat", side_effect=answers) as chat:
+            for expected in (1, 1, 0):
+                self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), expected)
+                self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
+        self.assertEqual(chat.call_count, 2)
+        self.assertEqual(chat.call_args.args[0][-1]["content"].count(quote), 2)
+        self.assertEqual(self.store.item(new["nid"])["status"], "duplicate")
+
+    def test_only_fresh_unsent_review_lead_gets_a_new_decision_within_budget(self):
+        quote = "Reviewers checked 15 transcripts per day."
+        lead = judged(8, review_only=True, excerpts=[quote], profile_tag=self.editor.profile_tag,
+                      title_ru="Нужна сверка с источником", summary_ru="Люди проверяли 15 записей в день.")
+        previous = self.add("Study of agents", verdict=judged(8))
+        self.send(previous)
+        ids = []
+        for age, status in ((47, "duplicate"), (49, "duplicate"), (10, "sent"), (10, "stale")):
+            uid = f"author:{len(ids)}"
+            nid = self.store.add_item(dict(uid=uid, source="metr", source_group="research",
+                                           title="Human oversight", summary=quote, published=iso(age),
+                                           url="https://metr.org/" + uid,
+                                           extra={"author_article": True, "max_age_hours": 48}))
+            pipeline.set_verdict(self.store, nid, lead if status != "sent" else judged(8))
+            self.store.mark(nid, status, sent=status == "sent")
+            pipeline.save_repeat_state(self.store, nid, self.store.last_send_id(), previous)
+            ids.append(nid)
+        with patch.object(self.editor, "_chat", return_value=('{"duplicate_of":null}', 1, 1)) as chat:
+            self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor, limit=0), 0)
+            self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
+            self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), 1)
+            self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), 0)
+        self.assertEqual(chat.call_count, 1)
+        self.assertIn(quote, chat.call_args.args[0][-1]["content"])
+        self.assertEqual([self.store.item(n)["status"] for n in ids], ["pending", "duplicate", "sent", "stale"])
+        self.assertTrue(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))

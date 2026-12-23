@@ -212,6 +212,7 @@ def recent_entry(row, verdict):
         "title_ru": str(verdict.get("title_ru") or ""),
         "identity": headlines.identity(row),
         "article": bool((row.get("extra") or {}).get("author_article")),
+        "card": (row, verdict),
         "event": event_tokens(verdict.get("event")),
         "entities": entity_tokens(row.get("title"), str(verdict.get("title_ru") or "")),
     }
@@ -358,6 +359,32 @@ def delivery_candidates(store, cfg):
     return ranked
 
 
+def reopen_author_repeats(store, cfg):
+    """Retire only pre-upgrade repeat decisions on fresh, unsent review cards."""
+    key = "author_fact_repeats_v1"
+    if store.kv_get(key):
+        return
+    with store.db:
+        if not store.db.execute("INSERT OR IGNORE INTO kv (k,v) VALUES (?, '1')", (key,)).rowcount:
+            return
+        rows = store.db.execute("""
+            SELECT i.nid FROM dedup_checks d JOIN items i ON i.nid=d.nid
+            LEFT JOIN stories s ON s.story_id=i.story_id
+            WHERE d.duplicate_of > 0 AND i.status IN ('duplicate','pending')
+              AND i.sent_at IS NULL AND s.sent_nid IS NULL
+              AND json_extract(i.extra, '$.author_article') = 1
+              AND NOT EXISTS (SELECT 1 FROM sends WHERE nid=i.nid)
+        """).fetchall()
+        for entry in rows:
+            nid = entry["nid"]
+            row = store.item(nid)
+            verdict = get_verdict(store, nid)
+            if (verdict and verdict.get("review_only") and not too_old_to_send(row, cfg)
+                    and render.article_copy(row, verdict)):
+                store.db.execute("DELETE FROM dedup_checks WHERE nid=?", (nid,))
+                store.db.execute("UPDATE items SET status='pending' WHERE nid=?", (nid,))
+
+
 def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
     """Ask the editor about repeats for the items that could go out next.
 
@@ -369,6 +396,7 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
     if llm is None or not getattr(llm, "enabled", False):
         return 0
     ensure_verdict_table(store)
+    reopen_author_repeats(store, cfg)
     limit = int(cfg.get("llm_repeat_checks_per_cycle", 6)) if limit is None else limit
     references = reference_channels(sources)
     recent = recent_sent(store, cfg)

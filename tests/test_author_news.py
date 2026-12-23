@@ -1,0 +1,103 @@
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from newsbot import feeds, http, pipeline, render
+from newsbot.llm import DeepSeek
+from newsbot.runner import Runner
+from test_editorial import StoreCase, iso, judged
+from test_audit import Transport
+
+ROOT = Path(__file__).resolve().parents[1]
+CFG = dict(json.loads((ROOT / "config.json").read_text()), politeness_delay_seconds=0, llm_delay_seconds=0)
+SOURCES = json.loads((ROOT / "sources.json").read_text())["sources"]
+
+
+class Authors(StoreCase):
+    def setUp(self):
+        super().setUp()
+        self.store.kv_set("chat_id", 1)
+        self.store.kv_set("bootstrap_done", 1)
+        self.tg = Transport()
+        self.editor = DeepSeek(api_key="test", store=self.store)
+        self.editor._resolved = "test"
+        self.runner = Runner(self.tg, self.store, SOURCES, CFG, llm=self.editor, verbose=False)
+
+    def collect(self, name, *entries):
+        source = next(s for s in self.runner.fast_sources() if s["name"] == name)
+        body = '<rss xmlns:content="urn:fixture"><channel>'
+        for title, url, date, detail in entries:
+            body += (f"<item><title>{title}</title><link>{url}</link><pubDate>{date}</pubDate>"
+                     f"<description>Short teaser</description><content:encoded>{detail}</content:encoded></item>")
+        with patch.object(feeds, "fetch", return_value=http.FetchResult(200, (body+"</channel></rss>").encode(), {})):
+            pipeline.collect(self.store, [source], CFG)
+
+    def test_late_roadmap_evidence_replaces_stale_tip_and_arrives_once_without_urgency(self):
+        url = "https://borischerny.com/ai/software-singularity.html"
+        nid = self.store.add_item(dict(uid="hn:1", url=url, source="hn_new", source_group="community",
+                                       title="Software singularity", published=iso(25)))
+        self.store.mark(nid, "stale")
+        date = iso(30)
+        entry = ("Software singularity", url, date,
+                 "Early context. "*800 + "Claude Code roadmaps took 4-6 months, then 2-3 months, then one month.")
+        self.collect("boris_cherny", entry)
+        verdict = judged(10, title_ru="Борис Черный рассказал о планах команды",
+                         summary_ru="По его словам, на последний план ушёл месяц.")
+        with patch.object(self.editor, "_chat", return_value=(json.dumps(verdict), 1, 1)) as chat:
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.assertIn("4-6 months", chat.call_args.args[0][-1]["content"])
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        self.assertIn(date[:10], self.tg.messages[0][1])
+        self.assertTrue(self.tg.messages[0][2]["silent"])
+        self.collect("boris_cherny", entry)
+        self.assertEqual(self.runner.maybe_deliver(), 0)
+
+    def test_related_assessments_are_distinct_but_angles_share_one_card(self):
+        title = "Independent Assessment of Anthropic Agent "
+        body = "METR studied agent control. Simulated tests have limitations."
+        self.collect("metr", (title+"Control", "https://metr.org/control", iso(), body),
+                     (title+"Alignment", "https://metr.org/alignment", iso(), body))
+        self.assertEqual(len({r["story_id"] for r in self.store.pending()}), 2)
+        angle = dict(kind="measurement", evidence="METR studied agent control.",
+                     text="Исследователи проверили контроль агентов.")
+        other = dict(kind="opinion", evidence="Simulated tests have limitations.",
+                     text="Авторы указывают на ограничения симуляции.")
+        verdict = judged(9, title_ru="Проверка агентов в лаборатории", summary_ru="Команда изучила систему контроля.",
+                         angles=[angle, angle, dict(other, evidence="fabricated"), other])
+        with patch.object(self.editor, "_chat", return_value=(json.dumps(verdict), 1, 1)):
+            pipeline.rerank_pending(self.store, SOURCES, CFG, self.editor, fast=True)
+        self.assertEqual(self.runner.maybe_deliver(), 1)
+        card = self.tg.messages[0][1]
+        self.assertEqual(card.count(angle["text"]), 1)
+        self.assertEqual(card.count(other["text"]), 1)
+        self.assertIn("Мнение", card)
+        self.assertIn("Измерение", card)
+        self.assertEqual(self.runner.maybe_deliver(), 0)
+
+    def test_primary_evidence_beats_funding_and_patch_noise_in_one_slot(self):
+        for title in ("OpenAI raises $5 billion in AI agent funding round",
+                      "Critical CVE patch for OpenAI agent plugin", "AI OSS scanner statistics"):
+            self.add(title)
+        self.collect("metr", ("Agent assessment", "https://metr.org/a", iso(28),
+                              "Experiments on oversight. "*30))
+        answer = judged(8, title_ru="Проверка работы агентов", summary_ru="Исследователи провели проверку.")
+        with patch.object(self.editor, "_chat", return_value=(json.dumps(answer), 1, 1)) as chat:
+            pipeline.rerank_pending(self.store, SOURCES, dict(CFG, llm_fast_max_per_cycle=1), self.editor, fast=True)
+        self.assertIn("https://metr.org/a", chat.call_args.args[0][-1]["content"])
+
+    def test_late_author_cannot_cross_breaking_deadline_after_reservation(self):
+        self.collect("metr", ("Agent assessment", "https://metr.org/a", iso(15), "A controlled test."))
+        row = self.store.pending()[0]
+        pipeline.set_verdict(self.store, row["nid"], judged(10, title_ru="Проверка работы агентов",
+                                                          summary_ru="Исследователи провели проверку."))
+        self.store.reserve_digest([row], kind="breaking")
+        self.assertEqual(self.runner.send_reserved(), 0)
+        self.assertEqual(self.store.item(row["nid"])["status"], "pending")
+
+    def test_scanner_counts_and_minor_cve_rank_below_concrete_impact(self):
+        from newsbot.score import score_item
+        def value(title):
+            return score_item(dict(title=title, published=iso()), {}, {})[0]
+        self.assertLess(value("OpenAI funding round"), value("OpenAI releases new video chat"))
+        self.assertLess(value("OpenAI AI OSS scanner statistics"), value("OpenAI"))
+        self.assertLess(value("OpenAI patches CVE-2026-1234"), value("OpenAI patches CVE-2026-1234 affecting millions"))

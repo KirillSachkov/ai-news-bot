@@ -459,7 +459,7 @@ class Store:
                     if key in old_extra and key not in extra:
                         extra[key] = old_extra[key]
         item["extra"] = extra
-        if saved:
+        if saved and not source.get("author_article"):
             # Precision belongs to the stored publication timestamp, not a
             # second feed that happens to use the same UID.
             observed = extra.copy()
@@ -489,7 +489,7 @@ class Store:
         """
         if order == "announcements":
             sql = ("SELECT * FROM items WHERE status='pending' "
-                   "AND json_extract(extra, '$.announcement') IS NOT NULL "
+                   "AND (json_extract(extra, '$.announcement') IS NOT NULL OR json_extract(extra, '$.author_article')=1) "
                    "ORDER BY discovered DESC, nid DESC LIMIT ?")
         elif order == "fresh":
             sql = ("SELECT * FROM items WHERE status='pending' "
@@ -875,7 +875,7 @@ class Store:
 
     # ----------------------------------------------------------------- stories
     def assign_story(self, nid, title, summary, source, group,
-                     window_minutes=90, min_shared=2, fuzzy=0.45):
+                     window_minutes=90, min_shared=2, fuzzy=0.45, author_url=None):
         """Attach an item to the story it belongs to, creating one if needed.
 
         Matching runs on two signals, because neither alone is enough:
@@ -890,6 +890,10 @@ class Store:
         entities = entity_tokens(title, (summary or "")[:300])
         signature = " ".join(sorted(
             w for w in re.findall(r"[a-zа-яё0-9]{3,}", (title or "").lower())))
+        # Author essays on different questions can share most headline words.
+        # Let the semantic repeat check decide across distinct articles.
+        if author_url:
+            event = "article:" + canonical_url(author_url)
         if event:
             signature = "@" + event
         cutoff = (datetime.now(timezone.utc)
@@ -994,7 +998,11 @@ class Store:
             return
         with self._lock, self.db:
             eligible = "sent_at IS NULL AND feedback IS NULL "
-            if confirmed:
+            if (item.get("extra") or {}).get("author_article"):
+                eligible += """AND (source_group='community' OR source=?)
+                               AND status IN ('pending','stale','expired','rejected')
+                               AND json_extract(extra,'$.author_article') IS NULL"""
+            elif confirmed:
                 # A date-only listing may have expired at noon UTC before RSS
                 # supplied the time. Refine the same announcement in place:
                 # keep its story, verdict, repeat decisions and delivery state.
@@ -1024,8 +1032,9 @@ class Store:
             else:
                 eligible += """AND source_group='community'
                                AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""
+            params = (item["source"],) if (item.get("extra") or {}).get("author_article") else ()
             row = self.db.execute("SELECT nid,source FROM items WHERE curl=? AND " + eligible,
-                                  (canonical,)).fetchone()
+                                  (canonical, *params)).fetchone()
             if not row:
                 return
             nid = row["nid"]
@@ -1033,7 +1042,7 @@ class Store:
                 UPDATE OR IGNORE items SET uid=?,url=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
                                            status='pending',score=0,ready_at=NULL
                 WHERE nid=? AND """ + eligible, (item["uid"], item["url"], item["source"], item.get("source_group"), item["title"],
-                  item.get("summary") or "", item["published"], json.dumps(item.get("extra") or {}), nid))
+                  item.get("summary") or "", item["published"], json.dumps(item.get("extra") or {}), nid, *params))
             if updated.rowcount:
                 # A previously judged headline has different evidence; its
                 # verdict and repeat checks must not mask the publisher's copy.
@@ -1043,7 +1052,8 @@ class Store:
                 self.db.execute("INSERT OR IGNORE INTO sightings VALUES (?,?,?)", (nid, row["source"], utc_now()))
                 self.db.execute("DELETE FROM story_items WHERE nid=?", (nid,))
                 self.assign_story(nid, item["title"], item.get("summary"), item["source"],
-                                  item.get("source_group"), window_minutes=window_minutes)
+                                  item.get("source_group"), window_minutes=window_minutes,
+                                  author_url=item["url"] if params else None)
 
     def confirm(self, item):
         with self.db:
@@ -1104,10 +1114,10 @@ class Store:
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(hours=hours)).isoformat(timespec="seconds")
         rows = self.db.execute(
-            "SELECT nid, title, summary, source, source_group, url, story_id, sent_at FROM items "
+            "SELECT nid, title, summary, source, source_group, url, story_id, sent_at, extra FROM items "
             "WHERE status='sent' AND sent_at >= ? ORDER BY sent_at DESC,nid DESC LIMIT ?",
             (cutoff, limit)).fetchall()
-        return [dict(r) for r in rows]
+        return [decode_extra(dict(r)) for r in rows]
 
     def last_send_id(self):
         row = self.db.execute("SELECT MAX(id) m FROM sends").fetchone()

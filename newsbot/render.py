@@ -152,6 +152,35 @@ def article_copy(item, verdict=None):
     return title, paragraphs
 
 
+ANGLE_TYPES = {"measurement":"Измерение", "opinion":"Мнение", "experience":"Опыт"}
+
+
+def article_angles(item, verdict):
+    if not (item.get("extra") or {}).get("author_article") or not isinstance(verdict, dict):
+        return []
+    raw = verdict.get("angles")
+    if not isinstance(raw, list):
+        return []
+    source = " ".join((item.get("summary") or "").split())
+    angles, seen = [], set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        kind, text, evidence = (entry.get(k) for k in ("kind", "text", "evidence"))
+        if not all(isinstance(s, str) for s in (kind, text, evidence)):
+            continue
+        text, evidence = " ".join(text.split()), " ".join(evidence.split())
+        if (kind not in ANGLE_TYPES or not 8 <= len(evidence) <= 180 or evidence not in source
+                or len(text) > 280 or not russian_prose(text) or list(complete_sentences(text)) != [text]
+                or evidence in seen or text in seen or text in str(verdict.get("summary_ru"))):
+            continue
+        seen.update((text, evidence))
+        angles.append((ANGLE_TYPES[kind], text, evidence))
+        if len(angles) == 2:
+            break
+    return angles
+
+
 def item_card(item, verdict=None, breaking=False):
     copy = article_copy(item, verdict)
     link = source_link(item.get("url"))
@@ -163,7 +192,10 @@ def item_card(item, verdict=None, breaking=False):
             and urlsplit(item["url"]).hostname in ("openai.com", "www.openai.com")
             and events.identity(item).startswith(("release:gpt", "bundle:gpt"))):
         link += '\n<a href="https://developers.openai.com/api/docs/guides/latest-model">Гайд по актуальной модели GPT</a>'
-    return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), "Источник · " + link])
+    if (item.get("extra") or {}).get("author_article"):
+        link += " · " + esc((item.get("published") or "")[:10])
+    angles = [label + " · " + esc(text) for label, text, _ in article_angles(item, verdict)]
+    return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), *angles, "Источник · " + link])
 
 
 def save_button(nid, prefix=""):

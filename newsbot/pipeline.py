@@ -211,6 +211,7 @@ def recent_entry(row, verdict):
         "title": row.get("title") or "",
         "title_ru": str(verdict.get("title_ru") or ""),
         "identity": headlines.identity(row),
+        "article": bool((row.get("extra") or {}).get("author_article")),
         "event": event_tokens(verdict.get("event")),
         "entities": entity_tokens(row.get("title"), str(verdict.get("title_ru") or "")),
     }
@@ -270,6 +271,8 @@ def matches_recent(row, verdict, recent):
         if mine["identity"] and other.get("identity"):
             if mine["identity"] == other["identity"]:
                 return other
+            continue
+        if mine["article"] and other.get("article"):
             continue
         if _names_nothing_new(mine_event, other["event"] - _EVENT_VERBS):
             return other
@@ -350,7 +353,8 @@ def delivery_candidates(store, cfg):
         ranked_ids = {row["nid"] for row in ranked}
         ranked.extend(row for row in fresh_candidates(store, limit)
                       if row["nid"] not in ranked_ids and
-                      (scoring.model_schedule_report(row) or headlines.launch_report(row) or (row.get("extra") or {}).get("announcement")))
+                      (scoring.model_schedule_report(row) or headlines.launch_report(row) or (row.get("extra") or {}).get("announcement")
+                       or (row.get("extra") or {}).get("author_article")))
     return ranked
 
 
@@ -491,6 +495,8 @@ def too_old_to_send(item, cfg):
     """
     # Discovery and measured interest affect browsing, never the publication deadline.
     limit = min(12, float(cfg.get("max_age_hours", 6)), freshness_limit(item, cfg))
+    if (item.get("extra") or {}).get("author_article"):
+        limit = min(48, freshness_limit(item, cfg))
     earliest = -float(cfg.get("future_tolerance_minutes", 15)) / 60
     published = item_age_hours(item)
     if published is None or not earliest <= published <= limit:
@@ -632,7 +638,7 @@ def collect(store, sources, cfg, verbose=False):
                 item["extra"] = dict(item.get("extra") or {}, announcement=announcement)
             primary = bool(announcement and source.get("role") != REFERENCE_ROLE and confirmed(item, source, cfg))
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
-                if source.get("type") in ("rss", "listing") and (source.get("official") or scoring.model_schedule_report(item) or
+                if source.get("type") in ("rss", "listing") and (source.get("official") or source.get("author_article") or scoring.model_schedule_report(item) or
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
                     store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)),
@@ -654,6 +660,7 @@ def collect(store, sources, cfg, verbose=False):
                     store.assign_story(
                         nid, item.get("title"), item.get("summary"),
                         name, source.get("group"),
+                        author_url=item.get("url") if (item.get("extra") or {}).get("author_article") else None,
                         window_minutes=int(cfg.get("corroboration_window_minutes", 360)))
                 except Exception as exc:
                     if verbose:
@@ -819,6 +826,13 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                  reverse=True)
     priority_waiting = bool(ordered)
     ids = {row["nid"] for row in ordered}
+    # One direct essay can take a normal assessment slot after protected news.
+    for row in eligible:
+        if ((row.get("extra") or {}).get("author_article") and row["nid"] not in ids
+                and row["score"] >= floor and priority(user_rules, row) not in ("less", "digest")):
+            ordered.append(row)
+            ids.add(row["nid"])
+            break
     while any(lanes):
         for lane in lanes[turn:] + lanes[:turn]:
             while lane and lane[0]["nid"] in ids:
@@ -1177,7 +1191,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         if (template or announcement or mode == "urgent") and age is not None and age <= float(cfg.get("max_age_hours", 6)):
             breaking = True
         only_digest = digest_only(row, mode) or publisher_digest
-        if mode == "less" or only_digest:
+        if mode == "less" or only_digest or age > 12:
             breaking = False
         if evening and (mode == "less" or breaking or (verdict and verdict.get("verdict") != "send")):
             continue
@@ -1303,7 +1317,7 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
         verdict = get_verdict(store, row["nid"])
         row = prepare_delivery(store, row, verbose)
         text = render.item_card(row, verdict=verdict, breaking=breaking)
-        if not text or too_old_to_send(row, cfg):
+        if not text or too_old_to_send(row, cfg) or (breaking and item_age_hours(row) > 12):
             continue
         keyboard = render.feedback_keyboard(row["nid"])
         try:

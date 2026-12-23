@@ -227,6 +227,9 @@ class Runner:
             if pipeline.too_old_to_send(row, self.cfg):
                 self.store.finish_digest(False, discard="stale")
                 continue
+            if kind == "breaking" and pipeline.item_age_hours(row) > 12:
+                self.store.finish_digest(False, discard="pending")
+                continue
             text = render.item_card(row, pipeline.get_verdict(self.store, row["nid"]), breaking=kind == "breaking")
             if text and kind == "idea":
                 silent = True
@@ -268,6 +271,8 @@ class Runner:
                 continue
             number = str(len(rows)+1) + ". "
             title, paragraphs = copy
+            if (row.get("extra") or {}).get("author_article"):
+                title += " · " + row["published"][:10]
             titles.append(title)
             detail = paragraphs[0] if len(paragraphs[0]) <= 220 else ""
             line = "<b>" + number + render.esc(title) + "</b>"

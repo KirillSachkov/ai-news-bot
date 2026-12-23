@@ -267,6 +267,16 @@ def score_item(item, source_cfg, weights, learning=True, cfg=None):
         score -= 0.4
         reasons.append("ru-only title -0.40")
 
+    if extra.get("author_article") and practical_idea(item):
+        score += 2
+        reasons.append("author analysis +2.00")
+    if (re.search(r"\bfunding\b|raises? \$|valuation|investment round|инвестиц|раунд финансирован", title, re.I)
+            or (re.search(r"\bcve-|vulnerabilit|уязвимост|oss scanner|сканер уязвимост", title, re.I)
+                and not re.search(r"millions?|миллион|actively exploited|in the wild|breach|утечк|"
+                                  r"массов|срочно обнов|data loss|revok", text, re.I))):
+        score -= 4
+        reasons.append("funding or limited impact -4.00")
+
     # noise penalties
     for pattern, penalty in NOISE_PATTERNS:
         if pattern.search(title) or pattern.search(summary):

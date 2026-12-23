@@ -5,6 +5,7 @@ from unittest.mock import patch
 from newsbot import feeds, http, pipeline, render
 from newsbot.llm import DeepSeek
 from newsbot.runner import Runner
+from newsbot.store import Store
 from test_editorial import StoreCase, iso, judged
 from test_audit import Transport
 
@@ -351,6 +352,7 @@ class Authors(StoreCase):
             for expected in (1, 1, 0):
                 self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), expected)
                 self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
+                self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, digest=True))
         self.assertEqual(chat.call_count, 2)
         self.assertEqual(chat.call_args.args[0][-1]["content"].count(quote), 2)
         self.assertEqual(self.store.item(new["nid"])["status"], "duplicate")
@@ -372,12 +374,21 @@ class Authors(StoreCase):
             self.store.mark(nid, status, sent=status == "sent")
             pipeline.save_repeat_state(self.store, nid, self.store.last_send_id(), previous)
             ids.append(nid)
-        with patch.object(self.editor, "_chat", return_value=('{"duplicate_of":null}', 1, 1)) as chat:
-            self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor, limit=0), 0)
-            self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
+        answers = [TimeoutError(), ('{"duplicate_of":null}', 1, 1)]
+        with patch.object(self.editor, "_chat", side_effect=answers) as chat:
+            for limit in (0, 1):
+                self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor, limit=limit), limit)
+                self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
+                offline = Store(self.store.path)
+                try:
+                    self.assertFalse(pipeline.select_due(offline, SOURCES, CFG, digest=True))
+                finally:
+                    offline.close()
             self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), 1)
             self.assertEqual(pipeline.check_repeats(self.store, SOURCES, CFG, self.editor), 0)
-        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(chat.call_count, 2)
         self.assertIn(quote, chat.call_args.args[0][-1]["content"])
         self.assertEqual([self.store.item(n)["status"] for n in ids], ["pending", "duplicate", "sent", "stale"])
         self.assertTrue(pipeline.select_due(self.store, SOURCES, CFG, llm=self.editor, digest=True))
+        self.send(self.add("Unrelated later story"))
+        self.assertFalse(pipeline.select_due(self.store, SOURCES, CFG, digest=True))

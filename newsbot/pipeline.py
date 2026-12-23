@@ -381,7 +381,7 @@ def reopen_author_repeats(store, cfg):
             verdict = get_verdict(store, nid)
             if (verdict and verdict.get("review_only") and not too_old_to_send(row, cfg)
                     and render.article_copy(row, verdict)):
-                store.db.execute("DELETE FROM dedup_checks WHERE nid=?", (nid,))
+                store.db.execute("UPDATE dedup_checks SET last_send_id=NULL WHERE nid=?", (nid,))
                 store.db.execute("UPDATE items SET status='pending' WHERE nid=?", (nid,))
 
 
@@ -1197,6 +1197,11 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         if too_old_to_send(row, cfg):
             if not dry:
                 store.mark(row["nid"], "stale")
+            continue
+        # A reopened author signal stays on hold across restarts, including
+        # offline digests. Only a decision for this feed can release it.
+        if verdict and verdict.get("review_only") and not repeat_state(store, row["nid"], last_id):
+            reasons["waiting_repeat"] += 1
             continue
         unseen = needs_judgement(verdict, llm) if editor_on else not verdict
         if verdict and not unseen and verdict.get("verdict") == "skip":

@@ -367,3 +367,73 @@ class EventFeed(StoreCase):
                 self.assertFalse(launch_report(item))
                 if "1017" not in title:
                     self.assertFalse(identity(item).startswith("release:"))
+
+    def test_feature_reports_survive_queue_and_do_not_merge_with_unrelated_support_news(self):
+        google = dict(MEDIA, name="gnews_ai_en", group="aggregator")
+        self.collect(google, "OpenAI is dropping Intel Mac support for ChatGPT and Codex next month - 9to5Mac",
+                     "https://news.google.com/1")
+        with patch.object(pipeline.http, "google_news_url", return_value=None):
+            self.collect(google, "OpenAI Adds a Sound Model to ChatGPT and Codex - The Defiant",
+                         "https://news.google.com/2")
+        title = "Sound Generation in ChatGPT and Codex"
+        body = ('<meta property="article:published_time" content="%s">'
+                '<p>Generate and layer realistic audio effects, ambience, instrumental music, and speech. '
+                'ChatGPT and Codex can now tap into a model built specifically for sound generation.</p>') % iso()
+        with patch.object(pipeline.http, "publisher_html", return_value=body):
+            self.collect(dict(HN, type="hn_new"), title, "https://community.openai.com/t/sound-generation/1447015")
+        self.assertEqual(len({r["story_id"] for r in self.store.pending()}), 3)
+        self.collect(MEDIA, "Other news", "https://example.org/latest")
+        cfg = dict(LIVE, pending_scan_limit=1, llm_fast_max_per_cycle=1, llm_fast_floor=14)
+        judge = FakeJudge()
+        with patch.object(judge, "judge", return_value=judged(3)) as assess:
+            pipeline.rerank_pending(self.store, [google, HN, MEDIA], cfg, judge, fast=True)
+        self.assertEqual(assess.call_args.args[0]["title"], title)
+        chosen = pipeline.select_due(self.store, [google, HN, MEDIA], cfg, llm=judge)
+        self.assertEqual([(urgent, r["title"]) for _, urgent, r in chosen], [(True, title)])
+
+    def test_feature_uses_dated_article_and_reaches_transport_on_budget_denial(self):
+        from newsbot.runner import Runner
+        from test_audit import Transport
+        self.store.kv_set("bootstrap_done", "yes")
+        self.store.kv_set("chat_id", 1)
+        self.send(self.add("Unrelated news"))
+        source = dict(HN, type="hn_new")
+        title = "Image editing in Gemini"
+        body = ('<meta property="article:published_time" content="%s">'
+                '<p>Gemini now supports image editing for all users in the app.</p>') % iso()
+        with patch.object(pipeline.http, "publisher_html", return_value=body):
+            self.collect(source, title, "https://blog.google/products/gemini/edit")
+            judge = FakeJudge(error="editor budget exhausted")
+            pipeline.rerank_pending(self.store, [source], LIVE, judge, fast=True)
+            runner = Runner(Transport(), self.store, [source], LIVE, judge)
+            self.assertEqual(runner.maybe_deliver(), 1)
+            self.assertEqual(runner.maybe_deliver(), 0)
+
+    def test_google_product_change_gets_article_before_assessment(self):
+        source = dict(MEDIA, name="gnews_ai_en", group="aggregator")
+        body = ('<meta property="article:published_time" content="%s">'
+                '<p>Claude Code now lets developers run tasks on their phones.</p>') % iso()
+        with patch.object(pipeline.http, "google_news_url", return_value="https://publisher.test/post"), \
+                patch.object(pipeline.http, "publisher_html", return_value=body):
+            self.collect(source, "Claude Code adds remote control", "https://news.google.com/rss/articles/xyz")
+        self.assertIn("phones", self.store.pending()[0]["summary"])
+
+    def test_feature_notice_requires_dated_evidence_and_respects_repeat_decisions(self):
+        source = dict(HN, type="hn_new")
+        judge = FakeJudge()
+        judge.duplicate_index = 0
+        self.send(self.add("Existing alert"))
+        for i, (title, host, age) in enumerate([
+                ("Sound generation in ChatGPT", "community.openai.com", 0),
+                ("Video generation in ChatGPT", "community.openai.com.example.org", 0),
+                ("Image generation in ChatGPT", "community.openai.com", 48),
+                ("Rumor: ChatGPT adds web search", "community.openai.com", 0)]):
+            body = ('<meta property="article:published_time" content="%s">'
+                    '<p>ChatGPT now supports sound generation, video generation, image generation and web search.</p>') % iso(age)
+            with patch.object(pipeline.http, "publisher_html", return_value=body):
+                self.collect(source, title, "https://%s/post/%s" % (host, i))
+        with patch.object(judge, "judge", return_value=judged(2)):
+            for _ in range(4):
+                pipeline.rerank_pending(self.store, [source], LIVE, judge, fast=True)
+        self.assertEqual(judge.calls, 1)
+        self.assertFalse(pipeline.select_due(self.store, [source], LIVE, llm=judge))

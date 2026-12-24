@@ -500,7 +500,8 @@ class Store:
         """
         if order == "announcements":
             sql = ("SELECT * FROM items WHERE status='pending' "
-                   "AND (json_extract(extra, '$.announcement') IS NOT NULL OR json_extract(extra, '$.author_article')=1) "
+                   "AND (json_extract(extra, '$.announcement') IS NOT NULL OR json_extract(extra, '$.author_article')=1 "
+                   "OR json_extract(extra, '$.feature_report')=1) "
                    "ORDER BY discovered DESC, nid DESC LIMIT ?")
         elif order == "fresh":
             sql = ("SELECT * FROM items WHERE status='pending' "

@@ -75,7 +75,7 @@ def identity(item):
     model = _MODEL.search(title)
     access = _ACCESS.search(title)
     if not (model or access or re.search(r"\b(outage|incident|disruption|degraded|resolved|сбой)\b", title, re.I)):
-        return ""
+        return "feature:" + title.casefold() if feature_report(item) else ""
     # A comparison inside the announcement can describe the new model.
     context = title
     if model and _ANNOUNCE.search(title[:model.start()]):
@@ -176,3 +176,55 @@ def launch_report(item):
     owner = next((org for prefix, org in owners.items() if name.startswith(prefix)), None)
     return bool(owner and (item.get("url") or "").lower().rstrip("/") ==
                 "https://huggingface.co/%s/%s" % (owner, name.replace(" ", "-")))
+
+
+_PRODUCT = re.compile(r"\b(?:ChatGPT|Codex|Claude(?: Code)?|Gemini|Copilot|Cursor|Grok|NotebookLM|Perplexity|DeepSeek|Qwen|Sora)\b", re.I)
+_FEATURE = re.compile(
+    r"\b(?:adds?|added|introduces?|rolls? out|brings|gets|gains|now supports|can now|"
+    r"now lets|ships|new feature|generation (?:in|for)|editing (?:in|for)|"
+    r"добавил[аи]?|получил[аи]?|научил\w*|теперь|появил\w*|запустил[аи]?)\b", re.I)
+
+
+def feature_report(item):
+    """Protect product changes for assessment, never certify a user-submitted title."""
+    title = normalized_title(item.get("title"))
+    rollout = re.search(r"\b(?:launches|unveils) .+? (?:in|for|to) ", title, re.I)
+    return bool(_PRODUCT.search(title) and (_FEATURE.search(title) or rollout)
+                and not (_FOLLOWUP.search(title) or _CAUTION.search(title)
+                         or parody(title) or uncertain_event(item)))
+
+
+def feature_notice(item):
+    """Attribute a concrete capability to the linked publication, even on a low fit score."""
+    from urllib.parse import urlsplit
+    title = normalized_title(item.get("title"))
+    summary = item.get("summary") or ""
+    if not (item.get("extra") or {}).get("feature_article"):
+        return None
+    if not feature_report(item) or parody(summary) or not re.search(
+            r"\b(?:can now|now supports|now lets|is now available)\b", summary, re.I):
+        return None
+    try:
+        link = urlsplit(item.get("url") or "")
+    except ValueError:
+        return None
+    if link.scheme != "https" or link.netloc not in {
+            "community.openai.com", "openai.com", "www.anthropic.com", "claude.com",
+            "blog.google", "github.blog", "cursor.com", "www.perplexity.ai"}:
+        return None
+    products = list(dict.fromkeys(_PRODUCT.findall(title)))
+    if not all(name.casefold() in summary.casefold() for name in products):
+        return None
+    for pattern, capability in (
+            (r"(?:sound|audio) generation", "генерация звука"),
+            (r"image generation", "генерация изображений"),
+            (r"video generation", "генерация видео"),
+            (r"image editing", "редактирование изображений"),
+            (r"web search", "поиск в интернете"),
+            (r"screen sharing", "демонстрация экрана")):
+        if re.search(pattern, title, re.I) and re.search(pattern, summary, re.I):
+            return dict(score=8, verdict="send", rubric="release", event=title,
+                        title_ru="Новая возможность в " + " и ".join(products),
+                        summary_ru="В публикации на %s описана новая функция – %s." % (link.hostname, capability),
+                        feature_notice=True)
+    return None

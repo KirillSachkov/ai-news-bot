@@ -123,15 +123,16 @@ CI, merge and deployment. A worker completion message or a closed Issue alone do
 
 ## Skill ownership
 
-Common procedures are copies installed from Kirill's private skill library in Home (`skills/skills.json`):
-`code-review`, `codebase-design`, `diagnosing-bugs`, `implement`, `implement-spec`, `prototype` and `tdd`
-from [Matt Pocock](https://github.com/mattpocock/skills). Each folder carries its license.
-Leave the copies unchanged: review upstream changes with `update`, then run the library's `sync`.
-Runtime discovery needs only this repository.
+Every skill here is a copy from Kirill's private skill library, `~/skill-library`, placed by its `skl` command;
+`.agents/skills.lock.json` records the version of each copy. `code-review`, `codebase-design`, `diagnosing-bugs`,
+`implement`, `implement-spec`, `improve-codebase-architecture`, `prototype` and `tdd` come from
+[Matt Pocock](https://github.com/mattpocock/skills);
+each folder carries its license. Change a skill with the `skill-library` skill: it asks whether the edit is for
+every project or for this one. Runtime discovery needs only this repository.
 
-The local `classify-change` folder has no counterpart in the shared set. It remains a
-project-owned procedure, byte-for-byte preserved under [its legacy identity record](../.agents/skills/lock.json).
-That record covers only this folder. Classification remains deferred under [WORKFLOW.md](../WORKFLOW.md).
+`classify-change` serves this project alone. Its identity is recorded in [the legacy record](../.agents/skills/lock.json),
+which covers only this folder.
+Classification remains deferred under [WORKFLOW.md](../WORKFLOW.md).
 Read [classification setup](agents/classification-setup.md) when reassessing that choice;
 installation never enables it or grants authority. An enabled project invokes the local classifier
 before implementation, after initial implementation and before a protected boundary, using the

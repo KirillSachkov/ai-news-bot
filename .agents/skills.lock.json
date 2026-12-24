@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "about": "Versions of the skills that Skill Library put here",
+  "skills": {
+    "classify-change": { "from": "classify-change", "version": "25a94d417da71c7c" },
+    "code-review": { "from": "code-review", "version": "1c5f2e13244bbf86" },
+    "codebase-design": { "from": "codebase-design", "version": "264baddee12e6f8f" },
+    "diagnosing-bugs": { "from": "diagnosing-bugs", "version": "f45a38ca320a5185" },
+    "implement": { "from": "implement", "version": "81ec0f21e279b93b" },
+    "implement-spec": { "from": "implement-spec", "version": "c6974cf299a80abb" },
+    "improve-codebase-architecture": { "from": "improve-codebase-architecture", "version": "56e04fc60e3a1b54" },
+    "prototype": { "from": "prototype", "version": "5985e8c0bf1c0b28" },
+    "tdd": { "from": "tdd", "version": "f586d738e2b7b4a1" }
+  }
+}

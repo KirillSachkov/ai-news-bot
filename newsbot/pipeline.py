@@ -623,6 +623,7 @@ def enrich_article_tip(store, items, source, cfg):
     if stamp and text and not too_old_to_send(dict(tip, original_published=stamp), cfg):
         tip["summary"] = feeds.article_context(text, 1200)
         if feature:
+            tip["url"] = url
             tip["extra"] = dict(tip.get("extra") or {}, feature_article=True)
 
 
@@ -709,12 +710,16 @@ def collect(store, sources, cfg, verbose=False):
             item["source_group"] = source.get("group")
             if headlines.feature_report(item):
                 item["extra"] = dict(item.get("extra") or {}, feature_report=True)
+                if name == "openai_announcements":
+                    item["extra"]["feature_article"] = True
             announcement = headlines.official_copy(item, source)
             if announcement:
                 item["extra"] = dict(item.get("extra") or {}, announcement=announcement)
             primary = bool(announcement and source.get("role") != REFERENCE_ROLE and confirmed(item, source, cfg))
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
-                if source.get("type") in ("rss", "listing") and (source.get("official") or source.get("author_article") or scoring.model_schedule_report(item) or
+                if source.get("type") in ("rss", "listing") and (
+                        name == "openai_announcements" or source.get("official")
+                        or source.get("author_article") or scoring.model_schedule_report(item) or
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
                     store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)),
@@ -974,8 +979,15 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     turn = int(store.kv_get("editor_shortlist_turn", "0")) % len(lanes)
     ordered = []
 
+    def feature_fallback(row):
+        if cfg.get("official_fallback") and priority_report(row, cfg, user_rules):
+            notice = headlines.feature_notice(row)
+            if notice:
+                return dict(notice, profile_tag=getattr(llm, "profile_tag", None))
+        return None
+
     def priority_evidence(row):
-        return bool((row.get("extra") or {}).get("feature_article"))
+        return (row["source"] == "openai_announcements", bool((row.get("extra") or {}).get("feature_article")))
 
     for row in sorted(eligible, key=priority_evidence, reverse=True):
         if (not (row.get("extra") or {}).get("announcement")
@@ -1039,12 +1051,10 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                         llm_used += 1  # Attempts, including failures, consume the allowance.
                         with http.request_budget(remaining):
                             verdict = llm.judge(row, group=row.get("source_group"))
-                        if (row.get("_schedule_priority") and verdict and cfg.get("official_fallback")
-                                and (float(verdict.get("score") or 0) < float(cfg.get("min_score", 7))
-                                     or not render.article_copy(row, verdict))):
-                            notice = headlines.feature_notice(row)
-                            if notice:
-                                verdict = dict(notice, profile_tag=llm.profile_tag)
+                        if verdict and (verdict.get("verdict") == "skip"
+                                        or float(verdict.get("score") or 0) < float(cfg.get("min_score", 7))
+                                        or not render.article_copy(row, verdict)):
+                            verdict = feature_fallback(row) or verdict
                         if (verdict and verdict.get("verdict") == "skip"
                                 and index.get(row["source"], {}).get("author_article")):
                             verdict = measured_lead(row, verdict)
@@ -1061,11 +1071,10 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                         with http.request_budget(remaining):
                             verdict = llm.translate_lead(row, verdict)
                 except Exception as exc:
+                    notice = feature_fallback(row)
+                    if notice:
+                        set_verdict(store, row["nid"], notice)
                     if str(exc) == "editor budget exhausted":
-                        notice = (headlines.feature_notice(row) if row.get("_schedule_priority")
-                                  and cfg.get("official_fallback") else None)
-                        if notice:
-                            set_verdict(store, row["nid"], dict(notice, profile_tag=llm.profile_tag))
                         # Only announcements already offered in this batch may use
                         # a template. A later launch can still use the reserve.
                         store.kv_set("limited_announcements", json.dumps([

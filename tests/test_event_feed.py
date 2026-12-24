@@ -437,3 +437,42 @@ class EventFeed(StoreCase):
                 pipeline.rerank_pending(self.store, [source], LIVE, judge, fast=True)
         self.assertEqual(judge.calls, 1)
         self.assertFalse(pipeline.select_due(self.store, [source], LIVE, llm=judge))
+
+    def test_direct_forum_feed_replaces_tip_and_recovers_from_editor_timeout_once(self):
+        import json
+        from pathlib import Path
+        sources = json.loads((Path(__file__).resolve().parents[1] / "sources.json").read_text())["sources"]
+        forum = next(s for s in sources if s["name"] == "openai_announcements")
+        self.assertEqual(forum["tier"], "fast")
+        self.assertFalse(forum.get("official"))
+        title = "Sound generation in ChatGPT and Codex"
+        url = "https://community.openai.com/t/sound-generation/1447015"
+        summary = "ChatGPT and Codex can now tap into a model built specifically for sound generation."
+        self.collect(HN, title, url)
+        self.collect(forum, title, url, summary)
+        judge = FakeJudge(error="timeout")
+        pipeline.rerank_pending(self.store, [forum], LIVE, judge, fast=True)
+        self.collect(forum, title, url, summary)
+        chosen = pipeline.select_due(self.store, [forum], LIVE, llm=judge)
+        self.assertEqual([r["source"] for _, _, r in chosen], ["openai_announcements"])
+        self.send(chosen[0][2]["nid"])
+        self.collect(forum, "OpenAI adds sound generation in ChatGPT and Codex", url+"2", summary)
+        judge = FakeJudge(error="editor budget exhausted")
+        pipeline.rerank_pending(self.store, [forum], LIVE, judge, fast=True)
+        self.assertFalse(pipeline.select_due(self.store, [forum], LIVE, llm=judge))
+
+    def test_second_feature_keeps_fallback_after_google_redirect(self):
+        source = dict(MEDIA, name="gnews_ai_en", group="aggregator")
+        for i, feature in enumerate(("sound generation", "image editing")):
+            body = ('<meta property="article:published_time" content="%s">'
+                    '<p>ChatGPT now supports %s on the web.</p>') % (iso(), feature)
+            with patch.object(pipeline.http, "google_news_url", return_value="https://openai.com/post%d" % i), \
+                    patch.object(pipeline.http, "publisher_html", return_value=body):
+                self.collect(source, "ChatGPT adds " + feature, "https://news.google.com/rss/articles/%d" % i)
+        judge = FakeJudge()
+        cfg = dict(LIVE, llm_fast_floor=0)
+        with patch.object(judge, "judge", return_value=judged(2)):
+            for _ in range(2):
+                pipeline.rerank_pending(self.store, [source], cfg, judge, fast=True)
+        for row in self.store.pending():
+            self.assertEqual(pipeline.get_verdict(self.store, row["nid"])["verdict"], "send")

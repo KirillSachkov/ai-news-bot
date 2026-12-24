@@ -75,7 +75,7 @@ def identity(item):
     model = _MODEL.search(title)
     access = _ACCESS.search(title)
     if not (model or access or re.search(r"\b(outage|incident|disruption|degraded|resolved|сбой)\b", title, re.I)):
-        return "feature:" + title.casefold() if feature_report(item) else ""
+        return feature_identity(title) if feature_report(item) else ""
     # A comparison inside the announcement can describe the new model.
     context = title
     if model and _ANNOUNCE.search(title[:model.start()]):
@@ -194,6 +194,29 @@ def feature_report(item):
                          or parody(title) or uncertain_event(item)))
 
 
+_CAPABILITIES = (
+    (r"(?:sound|audio) generation", "генерация звука"),
+    (r"image generation", "генерация изображений"),
+    (r"video generation", "генерация видео"),
+    (r"image editing", "редактирование изображений"),
+    (r"web search", "поиск в интернете"),
+    (r"screen sharing", "демонстрация экрана"))
+
+
+def feature_identity(title):
+    products = sorted(set(_PRODUCT.findall(title.casefold())))
+    capabilities = [name for pattern, name in _CAPABILITIES if re.search(pattern, title, re.I)]
+    remainder = _PRODUCT.sub("", title)
+    for pattern, _ in _CAPABILITIES:
+        remainder = re.sub(pattern, "", remainder, flags=re.I)
+    # Keep platform, tier, version and other qualifiers as distinct changes.
+    if capabilities and not re.sub(
+            r"\b(?:openai|google|anthropic|adds|introduces|in|to|and|for|now|supports)\b|[ ,&.!]", "",
+            remainder, flags=re.I):
+        return "feature:" + "+".join(products + capabilities)
+    return "feature:" + title.casefold()
+
+
 def feature_notice(item):
     """Attribute a concrete capability to the linked publication, even on a low fit score."""
     from urllib.parse import urlsplit
@@ -215,13 +238,7 @@ def feature_notice(item):
     products = list(dict.fromkeys(_PRODUCT.findall(title)))
     if not all(name.casefold() in summary.casefold() for name in products):
         return None
-    for pattern, capability in (
-            (r"(?:sound|audio) generation", "генерация звука"),
-            (r"image generation", "генерация изображений"),
-            (r"video generation", "генерация видео"),
-            (r"image editing", "редактирование изображений"),
-            (r"web search", "поиск в интернете"),
-            (r"screen sharing", "демонстрация экрана")):
+    for pattern, capability in _CAPABILITIES:
         if re.search(pattern, title, re.I) and re.search(pattern, summary, re.I):
             return dict(score=8, verdict="send", rubric="release", event=title,
                         title_ru="Новая возможность в " + " и ".join(products),

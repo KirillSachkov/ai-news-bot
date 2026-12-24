@@ -56,6 +56,15 @@
       "official": true
     },
     {
+      "name": "openai_announcements",
+      "type": "rss",
+      "group": "forum",
+      "weight": 1.4,
+      "url": "https://community.openai.com/c/announcements/6.rss",
+      "limit": 20,
+      "tier": "fast"
+    },
+    {
       "name": "openai_listing",
       "type": "listing",
       "group": "ai_lab",

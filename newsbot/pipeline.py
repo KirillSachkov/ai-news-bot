@@ -330,7 +330,8 @@ def priority_report(row, cfg, user_rules):
     from .preferences import priority
     if priority(user_rules, row) in ("less", "digest"):
         return False
-    if not scoring.model_schedule_report(row) and not (headlines.launch_report(row) and fresh_launch(row)):
+    if not (scoring.model_schedule_report(row) or headlines.feature_report(row)
+            or headlines.launch_report(row) and fresh_launch(row)):
         return False
     age = item_age_hours(row)
     return (age is not None and -float(cfg.get("future_tolerance_minutes", 15))/60 <= age
@@ -354,7 +355,8 @@ def delivery_candidates(store, cfg):
         ranked_ids = {row["nid"] for row in ranked}
         ranked.extend(row for row in fresh_candidates(store, limit)
                       if row["nid"] not in ranked_ids and
-                      (scoring.model_schedule_report(row) or headlines.launch_report(row) or (row.get("extra") or {}).get("announcement")
+                      (scoring.model_schedule_report(row) or headlines.feature_report(row) or headlines.launch_report(row)
+                       or (row.get("extra") or {}).get("announcement")
                        or (row.get("extra") or {}).get("author_article")))
     return ranked
 
@@ -591,22 +593,38 @@ def enrich_model_tips(store, items, source):
 
 
 def enrich_article_tip(store, items, source, cfg):
-    """Bound extra network work to one promising external link per HN New poll."""
-    if source.get("type") != "hn_new":
+    """Read at most one promising external article per HN New or Google feed poll."""
+    google = source["name"].startswith("gnews_")
+    if not google and source.get("type") != "hn_new":
         return
     from .publication import article
-    tips = [r for r in items if not r.get("summary") and not too_old_to_send(r, cfg)
-            and r["url"].startswith("https://") and not r["url"].startswith("https://news.ycombinator.com/")
-            and not r["title"].lower().startswith("show hn:") and not restricted(r, cfg)
-            and not store.exists(r["uid"]) and not store.exists_url(r["url"])]
+    tips = []
+    for i, row in enumerate(items):
+        feature = headlines.feature_report(row)
+        if not feature and (google or row.get("summary")):
+            continue
+        if (too_old_to_send(row, cfg) or not row["url"].startswith("https://")
+                or row["url"].startswith("https://news.ycombinator.com/")
+                or row["title"].lower().startswith("show hn:") or restricted(row, cfg)
+                or store.exists(row["uid"]) or store.exists_url(row["url"])):
+            continue
+        tips.append((feature, scoring.score_item(row, source, {}, cfg=cfg)[0], i, row))
     if not tips:
         return
-    score, _, tip = max((scoring.score_item(r, source, {}, cfg=cfg)[0], i, r) for i, r in enumerate(tips))
-    if score < float(cfg.get("llm_fast_floor", 5)):
+    feature, score, _, tip = max(tips)
+    if not feature and score < float(cfg.get("llm_fast_floor", 5)):
         return
-    stamp, text = article(http.publisher_html(tip["url"]), tip["url"])
+    url = tip["url"]
+    if google and url.startswith("https://news.google.com/"):
+        url = http.google_news_url(url, timeout=4)
+        if not url or restricted(dict(tip, url=url), cfg):
+            return
+    stamp, text = article(http.publisher_html(url), url)
     if stamp and text and not too_old_to_send(dict(tip, original_published=stamp), cfg):
         tip["summary"] = feeds.article_context(text, 1200)
+        if feature:
+            tip["url"] = url
+            tip["extra"] = dict(tip.get("extra") or {}, feature_article=True)
 
 
 def collect(store, sources, cfg, verbose=False):
@@ -690,12 +708,18 @@ def collect(store, sources, cfg, verbose=False):
                 stats["undated"] += 1
             item["source"] = name
             item["source_group"] = source.get("group")
+            if headlines.feature_report(item):
+                item["extra"] = dict(item.get("extra") or {}, feature_report=True)
+                if name == "openai_announcements":
+                    item["extra"]["feature_article"] = True
             announcement = headlines.official_copy(item, source)
             if announcement:
                 item["extra"] = dict(item.get("extra") or {}, announcement=announcement)
             primary = bool(announcement and source.get("role") != REFERENCE_ROLE and confirmed(item, source, cfg))
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
-                if source.get("type") in ("rss", "listing") and (source.get("official") or source.get("author_article") or scoring.model_schedule_report(item) or
+                if source.get("type") in ("rss", "listing") and (
+                        name == "openai_announcements" or source.get("official")
+                        or source.get("author_article") or scoring.model_schedule_report(item) or
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
                     store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)),
@@ -954,7 +978,18 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
              practical[:int(cfg.get("practical_llm_slots", 3))], general]
     turn = int(store.kv_get("editor_shortlist_turn", "0")) % len(lanes)
     ordered = []
-    for row in eligible:
+
+    def feature_fallback(row):
+        if cfg.get("official_fallback") and priority_report(row, cfg, user_rules):
+            notice = headlines.feature_notice(row)
+            if notice:
+                return dict(notice, profile_tag=getattr(llm, "profile_tag", None))
+        return None
+
+    def priority_evidence(row):
+        return (row["source"] == "openai_announcements", bool((row.get("extra") or {}).get("feature_article")))
+
+    for row in sorted(eligible, key=priority_evidence, reverse=True):
         if (not (row.get("extra") or {}).get("announcement")
                 and priority_report(row, cfg, user_rules)
                 and not story_view(store, row.get("story_id"), references)["sent_nid"]):
@@ -1016,6 +1051,10 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                         llm_used += 1  # Attempts, including failures, consume the allowance.
                         with http.request_budget(remaining):
                             verdict = llm.judge(row, group=row.get("source_group"))
+                        if verdict and (verdict.get("verdict") == "skip"
+                                        or float(verdict.get("score") or 0) < float(cfg.get("min_score", 7))
+                                        or not render.article_copy(row, verdict)):
+                            verdict = feature_fallback(row) or verdict
                         if (verdict and verdict.get("verdict") == "skip"
                                 and index.get(row["source"], {}).get("author_article")):
                             verdict = measured_lead(row, verdict)
@@ -1032,6 +1071,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                         with http.request_budget(remaining):
                             verdict = llm.translate_lead(row, verdict)
                 except Exception as exc:
+                    notice = feature_fallback(row)
+                    if notice:
+                        set_verdict(store, row["nid"], notice)
                     if str(exc) == "editor budget exhausted":
                         # Only announcements already offered in this batch may use
                         # a template. A later launch can still use the reserve.
@@ -1313,7 +1355,8 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         fallback = publisher_digest or trusted and (template or (
             cfg.get("official_fallback") and (degraded or (announcement and row["nid"] in limited_announcements)) and not verdict
             and (announcement or row.get("score", 0) >= min_score)))
-        if announcement and recent:
+        notice = bool(verdict and verdict.get("feature_notice") and not unseen)
+        if (announcement or notice) and recent:
             # Even without an editor, unresolved requests must wait. A denied
             # initial reservation is the only failure that made no request.
             failure = store.db.execute(
@@ -1322,7 +1365,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
             if failure and (failure["failures"] or failure["last_error"] != "editor budget exhausted"):
                 reasons["waiting_repeat"] += 1
                 continue
-            if cfg.get("official_fallback") and not unseen and verdict.get("verdict") == "send":
+            if (notice or cfg.get("official_fallback")) and not unseen and verdict.get("verdict") == "send":
                 fallback = bool(failure and failure["last_send_id"] == last_id)
         if require_verdict and unseen and not fallback:
             # The editor has not seen it yet, or saw it under an older profile:

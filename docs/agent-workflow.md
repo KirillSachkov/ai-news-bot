@@ -125,7 +125,8 @@ CI, merge and deployment. A worker completion message or a closed Issue alone do
 
 Every skill here is a copy from Kirill's private skill library, `~/skill-library`, placed by its `skl` command;
 `.agents/skills.lock.json` records the version of each copy. `code-review`, `codebase-design`, `diagnosing-bugs`,
-`implement`, `implement-spec`, `prototype` and `tdd` come from [Matt Pocock](https://github.com/mattpocock/skills);
+`implement`, `implement-spec`, `improve-codebase-architecture`, `prototype` and `tdd` come from
+[Matt Pocock](https://github.com/mattpocock/skills);
 each folder carries its license. Change a skill with the `skill-library` skill: it asks whether the edit is for
 every project or for this one. Runtime discovery needs only this repository.
 

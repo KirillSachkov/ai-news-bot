@@ -1041,6 +1041,12 @@ class Store:
                                AND (json_extract(extra,'$.announcement') IS NULL OR
                                     json_extract(extra,'$.date_precision') IS NOT 'day')
                                AND NOT EXISTS (SELECT 1 FROM confirmations c WHERE c.nid=items.nid)"""
+            elif item["source"] == "openai_announcements" and (item.get("extra") or {}).get("feature_article"):
+                # A nonempty redirect teaser may still contain only the headline.
+                eligible += """AND source_group IN ('community','aggregator')
+                               AND status IN ('pending','rejected')
+                               AND NOT EXISTS (SELECT 1 FROM dedup_checks d WHERE d.nid=items.nid
+                                               AND d.duplicate_of IS NOT NULL)"""
             else:
                 eligible += """AND source_group='community'
                                AND (status='pending' OR (status='rejected' AND coalesce(summary,'')=''))"""

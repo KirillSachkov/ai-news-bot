@@ -474,5 +474,26 @@ class EventFeed(StoreCase):
         with patch.object(judge, "judge", return_value=judged(2)):
             for _ in range(2):
                 pipeline.rerank_pending(self.store, [source], cfg, judge, fast=True)
-        for row in self.store.pending():
-            self.assertEqual(pipeline.get_verdict(self.store, row["nid"])["verdict"], "send")
+        self.assertCountEqual(
+            [(row["url"], pipeline.get_verdict(self.store, row["nid"])["verdict"])
+             for row in self.store.pending()],
+            [("https://openai.com/post0", "send"), ("https://openai.com/post1", "send")])
+
+    def test_direct_feed_recovers_rejected_thin_copy_without_reopening_sent_items(self):
+        forum = dict(MEDIA, name="openai_announcements", group="forum")
+        google = dict(MEDIA, name="gnews_ai_en", group="aggregator")
+        for i, source in enumerate((HN, google)):
+            url = "https://community.openai.com/t/feature/%d" % i
+            title = "Image generation in ChatGPT"
+            with patch.object(pipeline.http, "publisher_html", return_value=""):
+                self.collect(source, title, url, "Read more at the link.")
+            nid = next(r["nid"] for r in self.store.pending() if r["url"] == url)
+            pipeline.set_verdict(self.store, nid, judged(2))
+            self.store.mark(nid, "rejected")
+            summary = "ChatGPT now supports image generation from the conversation."
+            self.collect(forum, title, url, summary)
+            self.assertEqual(self.store.item(nid)["source"], forum["name"])
+            self.assertIsNone(pipeline.get_verdict(self.store, nid))
+            self.send(nid)
+            self.collect(forum, title, url, summary)
+            self.assertEqual(self.store.item(nid)["status"], "sent")

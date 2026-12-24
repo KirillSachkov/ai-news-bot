@@ -1,12 +1,13 @@
 ---
 name: implement-spec
-description: "Implement the result of /to-spec and /to-tickets in code."
-disable-model-invocation: true
+description: "Execute a whole specification or set of tickets when implementation is assigned. Planning and progress checks stay in the current chat."
 ---
+
+Follow the assigned project workflow. Start workers only for assigned execution and within the project’s delegation rules.
 
 You have been provided a spec. This spec should have tickets associated with it, describing how to implement the spec.
 
-The issue tracker should have been provided to you. If not, tell the user to run `/setup-matt-pocock-skills`.
+The issue tracker should have been provided to you. If not, tell the user to run `/setup-project`.
 
 The goal is the entire spec implemented on a single **integration branch**, with every ticket resolved the way the issue tracker closes work.
 

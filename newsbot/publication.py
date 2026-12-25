@@ -1,6 +1,7 @@
 """Read publication timestamps from publisher metadata, ignoring revision dates."""
 import json
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from urllib.parse import urldefrag
 
@@ -69,6 +70,12 @@ def original_date(html, url):
     return article(html, url)[0]
 
 
+def parse_stamp(value):
+    """Python 3.9 reads neither compact offsets nor short fractions."""
+    value = re.sub(r"(:\d\d)[.,]\d+", r"\1", value.strip().replace("Z", "+00:00"))
+    return datetime.fromisoformat(re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", value) if "T" in value else value)
+
+
 def publication_dates(html, url):
     """Split stated dates into exact times and calendar days. Raise on unusable markup."""
     parser = Publication(url)
@@ -76,15 +83,16 @@ def publication_dates(html, url):
     times, days, unreadable = [], [], 0
     for value in parser.dates:
         try:
-            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            stamp = parse_stamp(value)
         except (AttributeError, ValueError):
             unreadable += 1
             continue
-        days.append(stamp.date())
         if stamp.tzinfo:
             times.append(stamp)
-    # An older calendar day contradicts the exact time.
-    if times and min(days) < min(times).date():
+        else:
+            days.append(stamp.date())
+    # An older calendar day contradicts the exact time. One day is a time zone.
+    if times and days and min(days) < min(times).astimezone(timezone.utc).date() - timedelta(days=1):
         times = []
     return parser, times, days, unreadable
 

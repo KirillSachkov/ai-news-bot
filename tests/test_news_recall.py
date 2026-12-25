@@ -113,6 +113,15 @@ class PublisherDates(StoreCase):
             row = self.prepared(page=meta % now + ld % (self.url, extra))
             self.assertEqual(row["original_published"][:16], now[:16])
 
+    def test_time_zones_and_compact_stamps_are_not_conflicts(self):
+        from newsbot.publication import original_date
+        ld = '<script type="application/ld+json">{"@type":"NewsArticle","url":"%s","datePublished":"%s"}</script>'
+        utc, local, day = "2026-12-25T01:00:00Z", "2026-12-24T20:00:00-05:00", "2026-12-24"
+        for values in ((utc, local), (local, utc), (utc, day), (day, utc),
+                       ("2026-12-25T01:00:00+0000",), ("2026-12-25T01:00:00.5Z",)):
+            page = "".join(ld % (self.url, value) for value in values)
+            self.assertEqual(original_date(page, self.url), "2026-12-25T01:00:00+00:00", values)
+
     def test_prominent_discussion_without_page_date(self):
         url = "https://huggingface.co/zai-org/GLM-5.4"
         hn = dict(source="hn_new", url=url, title="GLM-5.4 Weights Released")
@@ -213,6 +222,8 @@ class LaunchNames(StoreCase):
         self.assertEqual(weights, ("release:glm5.4:weights", True))
         for title in ("GLM-5.4 open weights released", "Z.ai releases GLM-5.4 weights"):
             self.assertEqual(self.identity(title)[0], weights[0], title)
+            item = dict(title=title, url="https://z.ai/blog/weights", published=iso())
+            self.assertIsNone(events.official_copy(item, dict(official=True, type="rss", url="https://z.ai/rss")))
         self.assertNotEqual(weights[0], self.identity("Introducing GLM-5.4")[0])
         self.assertFalse(self.identity("GLM-5.4 Weights Released", "community", "https://huggingface.co/a/GLM-5.4")[1])
 

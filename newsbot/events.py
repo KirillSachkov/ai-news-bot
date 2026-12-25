@@ -135,7 +135,10 @@ def official_copy(item, source):
     title = normalized_title(item.get("title"))
     if len(title) > 180 or len(title.split()) > 25 or re.search(r"https?://|[<>]|\.\.\.|…", title):
         return None
-    kind = identity(item).partition(":")[0]
+    key = identity(item)
+    if key.endswith(":weights"):
+        return None  # Published weights are not a new model; the editor writes this card.
+    kind = key.partition(":")[0]
     if kind == "access":
         if re.search(r"\b(?:limits?|quotas?|лимит\w*)\b", title, re.I):
             headline = "Объявлены новые лимиты использования"

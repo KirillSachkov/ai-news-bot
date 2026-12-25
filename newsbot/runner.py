@@ -233,7 +233,7 @@ class Runner:
                 silent = True
             if kind == "news" and not self.cfg.get("ordinary_sound"):
                 silent = True
-            row = pipeline.prepare_delivery(self.store, row, self.verbose)
+            row = pipeline.prepare_delivery(self.store, row, self.verbose, cfg=self.cfg)
             if pipeline.too_old_to_send(row, self.cfg):
                 self.store.finish_digest(False, discard="stale")
                 continue
@@ -280,7 +280,7 @@ class Runner:
         lines = ["🌙 <b>Вечерняя подборка · %s</b>" % now.strftime("%d.%m")]
         rows, buttons, titles = [], [], []
         for _, _, row in selected:
-            row = pipeline.prepare_delivery(self.store, row, self.verbose)
+            row = pipeline.prepare_delivery(self.store, row, self.verbose, cfg=self.cfg)
             verdict = pipeline.get_verdict(self.store, row["nid"])
             copy = render.article_copy(row, verdict)
             link = render.source_link(row["url"])

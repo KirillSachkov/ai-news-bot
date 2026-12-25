@@ -173,6 +173,7 @@
       "url": "https://github.com/openai/openai-cookbook/commits/main.atom",
       "limit": 20,
       "editorial_lane": "practical",
+      "archive_only": true,
       "freshness_hours": 48,
       "title_prefix": "OpenAI Cookbook"
     },
@@ -462,6 +463,7 @@
       "url": "https://github.com/ggml-org/llama.cpp/releases.atom",
       "limit": 10,
       "editorial_lane": "practical",
+      "archive_only": true,
       "freshness_hours": 48
     },
     {

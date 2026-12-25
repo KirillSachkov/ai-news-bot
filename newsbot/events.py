@@ -7,9 +7,11 @@ from .score import uncertain_event, parody
 _DASH = str.maketrans("‐‑‒–—−", "------")
 _MODEL = re.compile(
     r"\b(?:gpt|gemini|claude|llama|grok|qwen|deepseek(?:[ -]r)?|kimi[ -]k|minimax[ -]m|glm|mistral|nano banana)"
-    r"(?:[ -](?:opus|sonnet|haiku|fable|mythos|small|large))?[ -]?v?\d+(?:\.\d+)*(?:[a-z])?"
+    r"(?:[ -](?:opus|sonnet|haiku|fable|mythos|small|large|live))?[ -]?v?\d+(?:\.\d+)*(?:[a-z])?"
     r"(?:[ -](?:astra|sol|neon|pro|flash|lite|mini|nano|max|ultra|codex|thinking|instant|preview|"
-    r"opus|sonnet|haiku|turbo|plus|code|\d+b|a\d+b)){0,4}(?:-\d{4}(?:\d{4})?)?\b|\bclaude[ -](?:fable|mythos)(?: preview)?\b", re.I)
+    r"opus|sonnet|haiku|turbo|plus|code|cyber|\d+b|a\d+b)){0,4}(?:-\d{4}(?:\d{4})?)?\b|\bclaude[ -](?:fable|mythos)(?: preview)?\b"
+    r"|\b(?:opus|sonnet|haiku) [4-9]\.\d+\b|\bgpt[ -]ada\b"
+    r"|\bgemini (?:helium|hydrogen)(?: for cyber)?\b", re.I)
 _ANNOUNCE = re.compile(
     r"\b(?:introducing|introduces?|unveils?|announces?|launches|launched|releases|released|"
     r"ships|debuts?|meet|вышла?|выпустил[аи]?|представил[аи]?|выкатил[аи]?)\s+"
@@ -30,7 +32,8 @@ _ACCESS = re.compile(
 
 
 def _model_key(name):
-    return re.sub(r"[ -]", "", re.sub(r"(?<=\d)[ -](?=\d)", "_", name.casefold()))
+    key = re.sub(r"[ -]", "", re.sub(r"(?<=\d)[ -](?=\d)", "_", name.casefold()))
+    return "claude" + key if key.startswith(("opus", "sonnet", "haiku")) else key
 
 
 _PAIR = re.compile(r"\s*(?:(?:, )?(?:and|и|&)|,)\s+(.+)$", re.I)
@@ -39,7 +42,8 @@ _VARIANT = re.compile(r"(gpt[ -]?\d+(?:\.\d+)*)[ -](mini|nano|astra|sol)", re.I)
 
 def _bundle_names(model, after):
     """Parse explicit lists and known shorthand pairs. Never treat arbitrary prose as a model."""
-    editions = re.split(r":|\s+(?:for|with|для)\b", after, maxsplit=1, flags=re.I)[0]
+    editions = re.split(r":|\.\s|\s+-\s|,\s+(?:calling|priced|debuts?)\b|\s+\(|\s+(?:for|with|at|on|для)\b",
+                        after, maxsplit=1, flags=re.I)[0]
     pair = _PAIR.fullmatch(editions.rstrip(".! "))
     if not pair:
         return ()
@@ -93,6 +97,8 @@ def identity(item):
     if not re.search(r"\b(?:for|для)\s+$", before, re.I) and re.search(
             r"\b(?:third[ -]party|quantization|gguf|fine[ -]?tune[ds]?|квантизаци\w*)\b", title, re.I):
         return "followup:" + title.casefold()
+    if not before and re.fullmatch(r" weights (?:are out|released)[.!]?", after, re.I):
+        return "release:" + _model_key(model.group()) + ":weights"
     if not before and re.fullmatch(r" (?:is out[.!]?|Update|Release)", after, re.I):
         return "release:" + _model_key(model.group())
     names = _bundle_names(model, after)
@@ -153,7 +159,7 @@ def launch_report(item):
     """Prioritize assessment only. A link supplied by a reader cannot confirm a launch."""
     title = normalized_title(item.get("title"))
     model = _MODEL.search(title)
-    if not model or not identity(item).startswith("release:"):
+    if not model or not identity(item).startswith(("release:", "bundle:")):
         return False
     # DeepSeek suffixes encode the build day. Allow timezone differences.
     build = re.fullmatch(r"DeepSeek.+-(\d{4})", model.group(), re.I)

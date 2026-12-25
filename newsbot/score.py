@@ -168,6 +168,22 @@ def _interest_hits(text, terms):
     return [t for t in terms if t and t in text]
 
 
+def publication_time(item, now):
+    """When the age of an item starts counting.
+
+    A calendar date found on that same UTC day gives no hour. Midnight would
+    expire every afternoon announcement on arrival, so the first observation
+    counts instead. Author essays keep their own longer calendar window.
+    """
+    published = item.get("published")
+    extra = item.get("extra") or {}
+    if published and extra.get("date_precision") == "day" and not extra.get("author_article"):
+        found = item.get("discovered") or now.isoformat()
+        if found[:10] == published[:10]:
+            return found
+    return published
+
+
 def _age_hours(published):
     if not published:
         return 6.0
@@ -218,7 +234,8 @@ def score_item(item, source_cfg, weights, learning=True, cfg=None):
             extra = {}
     if not isinstance(extra, dict):
         extra = {}
-    age = _age_hours(extra.get("freshness_at") or item.get("published"))
+    age = _age_hours(extra.get("freshness_at") or publication_time(
+        dict(item, extra=extra), datetime.now(timezone.utc)))
     window = float(extra.get("max_age_hours") or source_cfg.get("freshness_hours") or 12)
     freshness = max(-4.0, min(2.0, 2.0 - (age / max(6, window/2))))
     score += freshness

@@ -1,6 +1,6 @@
 """Read publication timestamps from publisher metadata, ignoring revision dates."""
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import urldefrag
 
@@ -63,6 +63,16 @@ class Publication(HTMLParser):
 
 def original_date(html, url):
     return article(html, url)[0]
+
+
+def calendar_date(html, url):
+    """The earliest day the publisher states, for pages without an exact time."""
+    parser = Publication(url)
+    try:
+        parser.feed(html)
+        return min((date.fromisoformat(value[:10]) for value in parser.dates), default=None)
+    except (AssertionError, AttributeError, TypeError, ValueError):
+        return None
 
 
 def article(html, url):

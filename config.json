@@ -110,5 +110,30 @@
   "editor_schedule_reserve": 4,
   "editor_monthly_tokens": 22000000,
   "event_llm_slots": 2,
-  "editor_pacing_burst": 5
+  "editor_pacing_burst": 5,
+  "aggregator_editor_share": 0.35,
+  "hn_prominent_points": 100,
+  "trusted_publishers": [
+    "apnews.com",
+    "arstechnica.com",
+    "axios.com",
+    "bleepingcomputer.com",
+    "bloomberg.com",
+    "businessinsider.com",
+    "cnbc.com",
+    "finance.yahoo.com",
+    "ft.com",
+    "nytimes.com",
+    "reuters.com",
+    "techcrunch.com",
+    "theinformation.com",
+    "thenewstack.io",
+    "theregister.com",
+    "theverge.com",
+    "venturebeat.com",
+    "washingtonpost.com",
+    "wired.com",
+    "wsj.com",
+    "zdnet.com"
+  ]
 }

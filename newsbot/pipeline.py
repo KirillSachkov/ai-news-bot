@@ -24,6 +24,7 @@ import json
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from . import events as headlines, feeds, render, score as scoring, x_sources, http
 from .store import publication_stamp, _COMMON_ENTITIES, canonical_url, entity_tokens, outlet_name, title_key, utc_now  # noqa: F401
@@ -493,11 +494,11 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
 
 def item_age_hours(item):
     """Age of an item in hours, or None when it carries no usable date."""
-    published = item.get("published")
-    if not published:
+    basis = scoring.age_basis(item, datetime.now(timezone.utc))
+    if not basis:
         return None
     try:
-        stamp = datetime.fromisoformat(str(published).replace("Z", "+00:00"))
+        stamp = datetime.fromisoformat(str(basis).replace("Z", "+00:00"))
     except ValueError:
         return None
     if stamp.tzinfo is None:
@@ -701,6 +702,8 @@ def collect(store, sources, cfg, verbose=False):
                         VALUES (?,?,?,?,?,?,?,?,?)""", (canonical_url(item["url"]), name, source.get("group"),
                         item["title"], item["url"], publication_stamp(item), utc_now(), item.get("summary"),
                         scoring.practical_idea(item)))
+            if source.get("archive_only"):
+                continue
             if not is_fresh_enough(item, cfg):
                 stats["old"] += 1
                 continue
@@ -854,6 +857,17 @@ def measured_lead(row, verdict):
     return verdict
 
 
+def aggregator_over_share(store, cfg):
+    share = cfg.get("aggregator_editor_share")
+    if share is None:
+        return False
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
+    total, aggregated = store.db.execute("""
+        SELECT count(*), coalesce(sum(i.source_group='aggregator'),0)
+          FROM verdicts v JOIN items i ON i.nid=v.nid WHERE v.ts>=?""", (cutoff,)).fetchone()
+    return aggregated > total * float(share)
+
+
 def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     """Score every pending item; send the shortlist to the LLM when enabled.
 
@@ -941,6 +955,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 eligible.append(row)
         else:
             remember_ready(row, verdict)
+    over_share = aggregator_over_share(store, cfg)
+    def yields(row):
+        return over_share and row.get("source_group") == "aggregator"
     if live:
         # Keep every report as evidence, but offer one carrier per story per pass.
         representatives = {}
@@ -950,7 +967,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 continue
             if story in ready_stories and ready_stories[story] >= evidence(row):
                 continue
-            strength = (confirmed(row, index.get(row["source"], {}), cfg), evidence(row), row["score"])
+            strength = (confirmed(row, index.get(row["source"], {}), cfg), priority_report(row, cfg, user_rules),
+                        not yields(row), evidence(row), row["score"])
             if story not in representatives or strength > representatives[story][0]:
                 representatives[story] = (strength, row)
         eligible = sorted((row for _, row in representatives.values()), key=lambda r: r["score"], reverse=True)
@@ -966,6 +984,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     general.sort(key=lambda r: priority(user_rules, r) not in ("less", "digest")
                  and scoring.specialized_launch(r), reverse=True)
     general.sort(key=lambda r: scoring.market_roundup(r) and priority(user_rules, r) not in ("more", "urgent"))
+    # Past its share an aggregator waits behind every lane, but may still use an idle editor.
+    deferred = [r for r in general if yields(r)]
+    events, practical, general = ([r for r in lane if not yields(r)] for lane in (events, practical, general))
     # Different URLs may cover one story; spend protected slots on distinct events.
     event_slots = []
     stories = set()
@@ -1021,6 +1042,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 row = lane.pop(0)
                 ordered.append(row)
                 ids.add(row["nid"])
+    ordered.extend(row for row in deferred if row["nid"] not in ids)
 
     if llm is not None and llm.enabled:
         failures = judge_failures(store)
@@ -1514,7 +1536,47 @@ def resolve_article_link(store, row, verbose=False):
     return row
 
 
-def prepare_delivery(store, row, verbose=False):
+def names_past_year(row):
+    """Old articles return to Hacker News with the year in the title or address."""
+    title = re.findall(r"[(\[]((?:19|20)\d\d)[)\]]", row["title"])
+    parts = urlsplit(row["url"])
+    address = re.findall(r"(?<!\d)((?:19|20)\d\d)(?:(?:0[1-9]|1[0-2])(?:[0-2]\d|3[01]))?(?!\d)",
+                         parts.path + "?" + parts.query)
+    # A current address may also mention an earlier year, so its latest one counts.
+    return any(int(max(years)) < datetime.now(timezone.utc).year for years in (title, address) if years)
+
+
+def feed_time(row, html, cfg):
+    """Accept the feed's timestamp when the publisher page gives no exact time.
+
+    A calendar date on the page decides by itself. It may run one day ahead of
+    the UTC feed because of the publisher's time zone. With no date at all, only
+    listed newsrooms and widely discussed Hacker News links are believed.
+    """
+    from .publication import calendar_date
+    published = row.get("published")
+    if not published:
+        return None
+    try:
+        day = calendar_date(html, row["url"])
+    except ValueError:
+        return None
+    if day:
+        ahead = (day - datetime.fromisoformat(published).date()).days
+        return published if ahead in (0, 1) else None
+    if names_past_year(row):
+        return None
+    host = (urlsplit(row["url"]).hostname or "").removeprefix("www.")
+    if host in cfg.get("trusted_publishers", ()):
+        return published
+    points = (row.get("extra") or {}).get("points") or 0
+    prominent = cfg.get("hn_prominent_points")
+    if row["source"].startswith("hn_") and prominent and points >= prominent:
+        return published
+    return None
+
+
+def prepare_delivery(store, row, verbose=False, *, cfg):
     from .publication import original_date
     row = resolve_article_link(store, row, verbose)
     source = row["source"]
@@ -1522,7 +1584,8 @@ def prepare_delivery(store, row, verbose=False):
                    and not row["title"].lower().startswith("show hn:")
                    and not row["url"].startswith("https://news.ycombinator.com/item?"))
     if source.startswith("gnews_") or external_hn:
-        stamp = original_date(http.publisher_html(row["url"]), row["url"])
+        html = http.publisher_html(row["url"])
+        stamp = original_date(html, row["url"]) or feed_time(row, html, cfg)
         row = dict(row, original_published=stamp)
     return row
 
@@ -1531,7 +1594,7 @@ def deliver(tg, store, chat_id, chosen, cfg, verbose=False, sources=None):
     sent = 0
     for value, breaking, row in chosen:
         verdict = get_verdict(store, row["nid"])
-        row = prepare_delivery(store, row, verbose)
+        row = prepare_delivery(store, row, verbose, cfg=cfg)
         text = render.item_card(row, verdict=verdict, breaking=breaking)
         if not text or too_old_to_send(row, cfg) or (breaking and item_age_hours(row) > 12):
             continue

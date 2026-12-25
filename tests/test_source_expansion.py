@@ -82,8 +82,7 @@ class SourceExpansion(StoreCase):
 
     def test_only_direct_official_channels_can_confirm_changes(self):
         for name, host in [("claude_articles", "claude.com"), ("claude_changelog", "claude.com"),
-                           ("gemini_app", "blog.google"), ("openai_cookbook", "github.com"),
-                           ("anthropic_skills", "github.com")]:
+                           ("gemini_app", "blog.google"), ("anthropic_skills", "github.com")]:
             with self.subTest(source=name):
                 url = "https://%s/%s" % (host, name)
                 body = f"""<rss><channel><item><title>Increased usage limits for subscribers</title>

@@ -494,11 +494,11 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
 
 def item_age_hours(item):
     """Age of an item in hours, or None when it carries no usable date."""
-    published = scoring.publication_time(item, datetime.now(timezone.utc))
-    if not published:
+    basis = scoring.age_basis(item, datetime.now(timezone.utc))
+    if not basis:
         return None
     try:
-        stamp = datetime.fromisoformat(str(published).replace("Z", "+00:00"))
+        stamp = datetime.fromisoformat(str(basis).replace("Z", "+00:00"))
     except ValueError:
         return None
     if stamp.tzinfo is None:
@@ -955,6 +955,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 eligible.append(row)
         else:
             remember_ready(row, verdict)
+    over_share = aggregator_over_share(store, cfg)
+    def yields(row):
+        return over_share and row.get("source_group") == "aggregator"
     if live:
         # Keep every report as evidence, but offer one carrier per story per pass.
         representatives = {}
@@ -964,7 +967,8 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 continue
             if story in ready_stories and ready_stories[story] >= evidence(row):
                 continue
-            strength = (confirmed(row, index.get(row["source"], {}), cfg), evidence(row), row["score"])
+            strength = (confirmed(row, index.get(row["source"], {}), cfg), priority_report(row, cfg, user_rules),
+                        not yields(row), evidence(row), row["score"])
             if story not in representatives or strength > representatives[story][0]:
                 representatives[story] = (strength, row)
         eligible = sorted((row for _, row in representatives.values()), key=lambda r: r["score"], reverse=True)
@@ -980,13 +984,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     general.sort(key=lambda r: priority(user_rules, r) not in ("less", "digest")
                  and scoring.specialized_launch(r), reverse=True)
     general.sort(key=lambda r: scoring.market_roundup(r) and priority(user_rules, r) not in ("more", "urgent"))
-    if aggregator_over_share(store, cfg):
-        # Google News supplies most headlines and few cards. Past its share it
-        # waits behind other sources, but may still use an idle editor.
-        def aggregated(row):
-            return row.get("source_group") == "aggregator"
-        events = [r for r in events if not aggregated(r)]
-        general.sort(key=aggregated)
+    # Past its share an aggregator waits behind every lane, but may still use an idle editor.
+    deferred = [r for r in general if yields(r)]
+    events, practical, general = ([r for r in lane if not yields(r)] for lane in (events, practical, general))
     # Different URLs may cover one story; spend protected slots on distinct events.
     event_slots = []
     stories = set()
@@ -1042,6 +1042,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                 row = lane.pop(0)
                 ordered.append(row)
                 ids.add(row["nid"])
+    ordered.extend(row for row in deferred if row["nid"] not in ids)
 
     if llm is not None and llm.enabled:
         failures = judge_failures(store)
@@ -1537,26 +1538,34 @@ def resolve_article_link(store, row, verbose=False):
 
 def names_past_year(row):
     """Old articles return to Hacker News with the year in the title or address."""
-    year = datetime.now(timezone.utc).year
-    stated = re.findall(r"[(\[]((?:19|20)\d\d)[)\]]", row["title"])
-    stated += re.findall(r"/((?:19|20)\d\d)(?=[/-])", urlsplit(row["url"]).path)
-    return any(int(value) < year for value in stated)
+    title = re.findall(r"[(\[]((?:19|20)\d\d)[)\]]", row["title"])
+    parts = urlsplit(row["url"])
+    address = re.findall(r"(?<!\d)((?:19|20)\d\d)(?:(?:0[1-9]|1[0-2])(?:[0-2]\d|3[01]))?(?!\d)",
+                         parts.path + "?" + parts.query)
+    # A current address may also mention an earlier year, so its latest one counts.
+    return any(int(max(years)) < datetime.now(timezone.utc).year for years in (title, address) if years)
 
 
 def feed_time(row, html, cfg):
     """Accept the feed's timestamp when the publisher page gives no exact time.
 
-    A calendar date on the page decides by itself. With no date at all, only
+    A calendar date on the page decides by itself. It may run one day ahead of
+    the UTC feed because of the publisher's time zone. With no date at all, only
     listed newsrooms and widely discussed Hacker News links are believed.
     """
     from .publication import calendar_date
     published = row.get("published")
-    if not published or names_past_year(row):
+    if not published:
         return None
-    day = calendar_date(html, row["url"])
+    try:
+        day = calendar_date(html, row["url"])
+    except ValueError:
+        return None
     if day:
         ahead = (day - datetime.fromisoformat(published).date()).days
         return published if ahead in (0, 1) else None
+    if names_past_year(row):
+        return None
     host = (urlsplit(row["url"]).hostname or "").removeprefix("www.")
     if host in cfg.get("trusted_publishers", ()):
         return published

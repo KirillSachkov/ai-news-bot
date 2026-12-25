@@ -93,9 +93,25 @@ class PublisherDates(StoreCase):
         self.assertTrue(self.sendable(url=url, page=page % (url, iso(1)[:10])))
         self.assertFalse(self.sendable(url=url, page=page % (url, "2026-01-02")))
         self.assertFalse(self.sendable(page=page % (self.url, "2026-01-02")))
-        self.assertIsNone(calendar_date(page % (url, "soon"), url))
+        tomorrow = iso(-23)[:10]
+        self.assertTrue(self.sendable(url=url, page=page % (url, tomorrow)))
+        self.assertTrue(self.sendable(url=url + "/2025/", page=page % (url + "/2025", iso(1)[:10])))
         # A date without a zone is still a readable calendar date.
         self.assertEqual(str(calendar_date(page % (url, "2026-12-19T10:00:00"), url)), "2026-12-19")
+
+    def test_unreadable_or_conflicting_dates_do_not_count_as_missing(self):
+        meta = '<meta property="article:published_time" content="%s">'
+        ld = '<script type="application/ld+json">{"@type":"NewsArticle","url":"%s","datePublished":%s}</script>'
+        old, now = "2020-11-24T16:37:30-05:00", iso(1)
+        for page in (meta % old + ld % (self.url, "null"), meta % old + ld % (self.url, '""'),
+                     meta % "November 24, 2020", ld % (self.url.rstrip("/"), '"%s"' % old),
+                     ld % (self.url, "null"), meta % now + ld % (self.url, '"2020-11-24"')):
+            self.assertFalse(self.sendable(page=page), page)
+            self.assertFalse(self.sendable(page=page, source="hn_new", points=900), page)
+        # The exact time wins over a matching calendar day or an empty field.
+        for extra in ('"%s"' % now[:10], "null"):
+            row = self.prepared(page=meta % now + ld % (self.url, extra))
+            self.assertEqual(row["original_published"][:16], now[:16])
 
     def test_prominent_discussion_without_page_date(self):
         url = "https://huggingface.co/zai-org/GLM-5.4"
@@ -103,7 +119,11 @@ class PublisherDates(StoreCase):
         self.assertTrue(self.sendable(points=277, **hn))
         self.assertFalse(self.sendable(points=12, **hn))
         self.assertFalse(self.sendable(source="hn_new", url=url, points=277, title="The Singularity (1996)"))
-        self.assertFalse(self.sendable(source="hn_new", url="https://a.example/2019/05/post", points=277))
+        for path in ("2019/05/post", "ai-report-2024", "blog/2024", "20240512-x", "x?date=2024-01-02"):
+            self.assertFalse(self.sendable(source="hn_new", url="https://a.example/" + path, points=277), path)
+        year = datetime.now(timezone.utc).year
+        self.assertTrue(self.sendable(source="hn_new", url="https://a.example/%d/12/since-2025" % year,
+                                      points=277, title="Backdoor in anacron since Dec 2025"))
         self.assertFalse(self.sendable(source="gnews_ai_en", url="https://a.example/post", points=277))
 
 
@@ -121,7 +141,7 @@ class EditorBudget(StoreCase):
 
     def judge_one(self):
         editor = FakeJudge()
-        sources = [SOURCES[n] for n in ("gnews_ai_en", "techmeme")]
+        sources = [SOURCES[n] for n in ("gnews_ai_en", "techmeme", "anthropic_skills")]
         pipeline.rerank_pending(self.store, sources, dict(CFG, llm_fast_max_per_cycle=1), editor, fast=True)
         return list(editor.judged)
 
@@ -138,6 +158,22 @@ class EditorBudget(StoreCase):
         self.history(8, 2)
         self.rivals()
         self.assertEqual(self.judge_one(), ["Bun compiler cuts Claude agent memory"])
+
+    def test_google_news_yields_to_every_lane_and_to_another_carrier(self):
+        self.history(10, 0)
+        title = "OpenAI Anthropic Claude agent open source model benchmark"
+        self.add(title, source="gnews_ai_en", group="aggregator", summary="Long summary")
+        self.add("Agent skill for reviews", source="anthropic_skills", group="tools", hours_ago=9)
+        for turn in range(3):
+            with self.subTest(turn=turn):
+                self.store.kv_set("editor_shortlist_turn", str(turn))
+                self.assertEqual(self.judge_one(), ["Agent skill for reviews"])
+                self.store.db.execute("DELETE FROM verdicts WHERE nid=(SELECT max(nid) FROM items)")
+        self.store.db.execute("DELETE FROM items WHERE source='anthropic_skills'")
+        carrier = self.add("Benchmark of open agents", source="techmeme")
+        self.store.db.execute("UPDATE items SET story_id=(SELECT story_id FROM items WHERE title=?) WHERE nid=?",
+                              (title, carrier))
+        self.assertEqual(self.judge_one(), ["Benchmark of open agents"])
 
     def test_google_news_competes_normally_below_its_share(self):
         self.history(1, 9)
@@ -175,11 +211,14 @@ class LaunchNames(StoreCase):
     def test_weights_are_separate_from_the_model_release(self):
         weights = self.identity("GLM-5.4 Weights Released", "community", "https://huggingface.co/zai-org/GLM-5.4")
         self.assertEqual(weights, ("release:glm5.4:weights", True))
+        for title in ("GLM-5.4 open weights released", "Z.ai releases GLM-5.4 weights"):
+            self.assertEqual(self.identity(title)[0], weights[0], title)
         self.assertNotEqual(weights[0], self.identity("Introducing GLM-5.4")[0])
         self.assertFalse(self.identity("GLM-5.4 Weights Released", "community", "https://huggingface.co/a/GLM-5.4")[1])
 
     def test_related_stories_do_not_become_launches(self):
         for title in ("Gemini Helium for cyber is Google's latest AI model for cyber defense",
+                      "Introducing Claude Opus 5.6 and Sonnet 5.6 on GitHub Copilot",
                       "GitHub adds Claude Opus 5.6 and Sonnet 5.6 to Copilot",
                       "Claude Opus 5.6 and Sonnet 5.6 come with artifacts called 3D Builds",
                       "Anthropic may launch Claude Opus 5.6 and Sonnet 5.6",

@@ -11,7 +11,7 @@ _MODEL = re.compile(
     r"(?:[ -](?:astra|sol|neon|pro|flash|lite|mini|nano|max|ultra|codex|thinking|instant|preview|"
     r"opus|sonnet|haiku|turbo|plus|code|cyber|\d+b|a\d+b)){0,4}(?:-\d{4}(?:\d{4})?)?\b|\bclaude[ -](?:fable|mythos)(?: preview)?\b"
     r"|\b(?:opus|sonnet|haiku) [4-9]\.\d+\b|\bgpt[ -]ada\b"
-    r"|\bgemini (?:helium|hydrogen)(?: for cyber)?\b", re.I)
+    r"|\bgemini helium(?: for cyber)?\b", re.I)
 _ANNOUNCE = re.compile(
     r"\b(?:introducing|introduces?|unveils?|announces?|launches|launched|releases|released|"
     r"ships|debuts?|meet|вышла?|выпустил[аи]?|представил[аи]?|выкатил[аи]?)\s+"
@@ -42,7 +42,7 @@ _VARIANT = re.compile(r"(gpt[ -]?\d+(?:\.\d+)*)[ -](mini|nano|astra|sol)", re.I)
 
 def _bundle_names(model, after):
     """Parse explicit lists and known shorthand pairs. Never treat arbitrary prose as a model."""
-    editions = re.split(r":|\.\s|\s+-\s|,\s+(?:calling|priced|debuts?)\b|\s+\(|\s+(?:for|with|at|on|для)\b",
+    editions = re.split(r":|\.\s|\s+-\s|,\s+(?:calling|priced|debuts?)\b|\s+\(|\s+(?:for|with|для)\b|\s+at\b(?=.*\bpric)",
                         after, maxsplit=1, flags=re.I)[0]
     pair = _PAIR.fullmatch(editions.rstrip(".! "))
     if not pair:
@@ -97,7 +97,8 @@ def identity(item):
     if not re.search(r"\b(?:for|для)\s+$", before, re.I) and re.search(
             r"\b(?:third[ -]party|quantization|gguf|fine[ -]?tune[ds]?|квантизаци\w*)\b", title, re.I):
         return "followup:" + title.casefold()
-    if not before and re.fullmatch(r" weights (?:are out|released)[.!]?", after, re.I):
+    if (not before and re.fullmatch(r" (?:open )?weights (?:are out|released)[.!]?", after, re.I)
+            or _ANNOUNCE.search(before) and re.fullmatch(r" (?:open )?weights[.!]?", after, re.I)):
         return "release:" + _model_key(model.group()) + ":weights"
     if not before and re.fullmatch(r" (?:is out[.!]?|Update|Release)", after, re.I):
         return "release:" + _model_key(model.group())

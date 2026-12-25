@@ -1,14 +1,18 @@
 """Read publication timestamps from publisher metadata, ignoring revision dates."""
 import json
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import urldefrag
+
+
+def same_page(link, url):
+    return urldefrag(link).url.rstrip("/") == urldefrag(url).url.rstrip("/")
 
 
 class Publication(HTMLParser):
     def __init__(self, url):
         super().__init__()
-        self.url = urldefrag(url).url
+        self.url = url
         self.dates = []
         self.paragraphs = []
         self.in_paragraph = False
@@ -57,7 +61,7 @@ class Publication(HTMLParser):
                     if isinstance(page, dict):
                         page = page.get("@id") or page.get("id")
                     link = node.get("url") or page or node.get("@id")
-                    if isinstance(link, str) and urldefrag(link).url == self.url:
+                    if isinstance(link, str) and same_page(link, self.url):
                         self.dates.append(node["datePublished"])
 
 
@@ -65,25 +69,47 @@ def original_date(html, url):
     return article(html, url)[0]
 
 
-def calendar_date(html, url):
-    """The earliest day the publisher states, for pages without an exact time."""
+def publication_dates(html, url):
+    """Split stated dates into exact times and calendar days. Raise on unusable markup."""
     parser = Publication(url)
+    parser.feed(html)
+    times, days, unreadable = [], [], 0
+    for value in parser.dates:
+        try:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (AttributeError, ValueError):
+            unreadable += 1
+            continue
+        days.append(stamp.date())
+        if stamp.tzinfo:
+            times.append(stamp)
+    # An older calendar day contradicts the exact time.
+    if times and min(days) < min(times).date():
+        times = []
+    return parser, times, days, unreadable
+
+
+def calendar_date(html, url):
+    """The earliest stated day, None when the page states none.
+
+    Raise ValueError for a stated but unreadable date: it is not a missing one.
+    """
     try:
-        parser.feed(html)
-        return min((date.fromisoformat(value[:10]) for value in parser.dates), default=None)
-    except (AssertionError, AttributeError, TypeError, ValueError):
-        return None
+        _, _, days, unreadable = publication_dates(html, url)
+    except (AssertionError, OverflowError) as exc:
+        raise ValueError("unreadable page") from exc
+    if unreadable:
+        raise ValueError("unreadable publication date")
+    return min(days, default=None)
 
 
 def article(html, url):
-    parser = Publication(url)
     try:
-        parser.feed(html)
-        dates = [datetime.fromisoformat(value.replace("Z", "+00:00")) for value in parser.dates]
-        if dates and all(date.tzinfo for date in dates):
+        parser, times, _, _ = publication_dates(html, url)
+        if times:
             paragraphs = ("".join(parts).strip() for parts in parser.paragraphs)
             text = "\n".join(p for p in paragraphs if len(p) > 20)
-            return min(dates).astimezone(timezone.utc).isoformat(), text
-    except (AssertionError, AttributeError, ValueError, OverflowError):
+            return min(times).astimezone(timezone.utc).isoformat(), text
+    except (AssertionError, ValueError, OverflowError):
         pass
     return None, ""

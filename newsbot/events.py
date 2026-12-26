@@ -85,10 +85,10 @@ def identity(item):
     if change:
         if not change["reset"]:
             return "access:" + title.casefold().rstrip(".!")
+        prefix = "reset:again:" if repeated_reset(change, item) else "reset:"
         if general_reset(change):
-            prefix = "reset:again:" if repeated_reset(change, item) else "reset:"
             return prefix + (change["before"] or change["after"]).casefold()
-        return "reset:" + title.casefold().rstrip(".!")
+        return prefix + title.casefold().rstrip(".!")
     model = _MODEL.search(title)
     access = _ACCESS.search(title)
     if not (model or access or re.search(r"\b(outage|incident|disruption|degraded|resolved|сбой)\b", title, re.I)):
@@ -231,15 +231,39 @@ _QUOTA_DOUBT = re.compile(r"\b(?:опроверг\w*|фейк\w*|ошибочн\
                           r"yesterday|last week|вчера|на прошлой неделе)\b", re.I)
 
 
-_RECENT_TIME = re.compile(
-    r"^(?:только что|сегодня|сейчас|(?P<half>полчаса назад)|(?P<hour>час назад|an? hour ago)|"
-    r"(?P<count>[1-9]\d?) (?:(?P<minutes>минут[уы]? назад|minutes? ago)|час(?:а|ов)? назад|hours? ago))[, ]+", re.I)
+_RELATIVE_TIME = (
+    r"(?:только что|сегодня|сейчас|(?P<half>полчаса назад)|(?P<hour>час назад|an? hour ago)|"
+    r"(?P<count>[1-9]\d?) (?:(?P<minutes>минут[уы]? назад|minutes? ago)|час(?:а|ов)? назад|hours? ago))")
+_RECENT_TIME = re.compile("^" + _RELATIVE_TIME + "[, ]+", re.I)
+_TIME_SUFFIX = re.compile("[, ]+" + _RELATIVE_TIME + "$", re.I)
+
+
+def reset_statement(description, product):
+    return re.fullmatch(
+            r"пользователи (?:получат|получили) дополнительный объ[её]м работы(?: с ии-агентом)?|"
+            rf"(?:всем )?пользователям (?:(?:уже|снова|повторно) )?(?:сбросили|обнулили) лимиты(?: (?:в )?{re.escape(product.casefold())})?|"
+            r"(?:all )?(?:users|subscribers) (?:get|received) a fresh quota(?: for the holidays)?|"
+            r"(?:usage )?limits (?:were|have been) reset for (?:every account|everyone|all users)",
+            description.rstrip(".!")) is not None
 
 
 def quota_delay_hours(item):
-    """Time from the reported action to publication, for explicit relative timestamps."""
-    when = _RECENT_TIME.match((item.get("summary") or "").strip())
-    if not when or not quota_change(item):
+    """Apply a relative time only when it introduces the reset itself."""
+    if not item.get("summary"):
+        return 0
+    change = quota_change(item)
+    if not change or not change["reset"]:
+        return 0
+    product = change["before"] or change["after"]
+    # A preceding story about running out of quota may have its own date.
+    # Leave ambiguous reports to the editor instead of expiring them unseen.
+    description = normalized_title(item["summary"]).casefold()
+    first = re.split(r"[.!?]", description, maxsplit=1)[0].strip()
+    when = _RECENT_TIME.match(first) or _TIME_SUFFIX.search(first)
+    if not when:
+        return 0
+    first = (first[:when.start()] + first[when.end():]).strip()
+    if not reset_statement(first, product) and first != normalized_title(item["title"]).casefold().rstrip(".!"):
         return 0
     if when["count"]:
         return int(when["count"]) / (60 if when["minutes"] else 1)
@@ -250,7 +274,7 @@ def quota_delay_hours(item):
 
 _REPEAT_RESET = re.compile(
     r"\b(?:снова|повторно|во второй раз) (?:сбросил\w*|обнулил\w*|восстановил\w*) лимиты|"
-    r"\b(?:это|состоялся|произош[её]л) (?:уже )?(?:второй|повторный) сброс\b|"
+    r"(?:^|\b(?:это|состоялся|произош[её]л) )(?:уже )?(?:второй|повторный) сброс\b|"
     r"\b(?:limits (?:were |have been )?reset again|(?:this is|completed) (?:the |a )?second reset)\b", re.I)
 
 
@@ -266,7 +290,8 @@ def quota_change(item):
     match = _QUOTA_ACTION.fullmatch(title)
     if not match or uncertain_event(item):
         return None
-    text = title + " " + _RECENT_TIME.sub("", item.get("summary") or "")
+    summary = normalized_title(item.get("summary")).rstrip(".!")
+    text = title + " " + _TIME_SUFFIX.sub("", _RECENT_TIME.sub("", summary))
     if parody(text) or _CAUTION.search(text) or _QUOTA_DOUBT.search(text):
         return None
     maker = match["maker"]
@@ -302,12 +327,8 @@ def reset_notice(item, source):
     title = normalized_title(item.get("title")).casefold()
     if description.endswith(title):
         description = re.sub(r" подробнее на [\w .-]+ ?:$", "", description[:-len(title)].strip())
-    if not re.fullmatch(
-            r"пользователи (?:получат|получили) дополнительный объ[её]м работы(?: с ии-агентом)?|"
-            rf"(?:всем )?пользователям (?:(?:уже|снова|повторно) )?(?:сбросили|обнулили) лимиты(?: (?:в )?{re.escape(product.casefold())})?|"
-            r"(?:all )?(?:users|subscribers) (?:get|received) a fresh quota(?: for the holidays)?|"
-            r"(?:usage )?limits (?:were|have been) reset for (?:every account|everyone|all users)",
-            description.rstrip(".!")):
+    description = _TIME_SUFFIX.sub("", description.rstrip(".!"))
+    if not reset_statement(description, product):
         return None
     text = f"По сообщению {link.hostname}, компания {maker} восстановила доступный объём работы в {product}."
     detail = reset["detail"].casefold()

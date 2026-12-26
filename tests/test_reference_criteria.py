@@ -154,6 +154,48 @@ class AccessNews(StoreCase):
         pipeline.rerank_pending(self.store, self.sources, CFG, editor)
         self.assertEqual(editor.judged, ["OpenAI сбросила лимиты Codex"])
 
+    def test_time_of_the_previous_exhaustion_does_not_expire_a_new_reset(self):
+        nid = self.collect("OpenAI сбросила лимиты Codex",
+                           "24 часа назад пользователи исчерпали недельную квоту. "
+                           "Только что OpenAI сбросила лимиты Codex для всех пользователей.")
+        editor = BorderlineEditor()
+        approved = judged(8, title_ru="OpenAI сбросила лимиты Codex",
+                          summary_ru="Сброс затронул всех пользователей.")
+        with patch.object(editor, "judge", return_value=approved):
+            pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertEqual(self.chosen_nids(llm=editor, cfg=CFG, ordinary=False, automatic=True), [nid])
+
+    def test_elapsed_time_after_the_reset_also_counts_against_freshness(self):
+        self.collect("OpenAI resets Codex usage limits", "Limits were reset for everyone 9 hours ago.", age=10)
+        editor = BorderlineEditor()
+        pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertFalse(editor.judged)
+
+    def test_a_second_reset_for_the_same_plan_is_not_silently_discarded(self):
+        title = "OpenAI сбросила лимиты Codex для тарифа Pro"
+        self.send(self.add(title, source="the_geek", group="ru"))
+        nid = self.collect(title, "Второй сброс за выходные. Пользователям обнулили лимиты Codex.")
+        editor = BorderlineEditor()
+        approved = judged(8, title_ru="OpenAI снова сбросила лимиты Codex для Pro",
+                          summary_ru="За выходные это уже второй сброс.")
+        with patch.object(editor, "judge", return_value=approved):
+            pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertEqual(editor.calls, 1)
+        self.assertEqual(self.chosen_nids(llm=editor, cfg=CFG, automatic=True), [nid])
+
+    def test_editor_can_still_reject_a_repeat_on_the_same_plan(self):
+        title = "OpenAI сбросила лимиты Codex для тарифа Pro"
+        self.send(self.add(title, source="the_geek", group="ru"))
+        nid = self.collect(title, "Это второй сброс за выходные. Пользователям снова обнулили лимиты Codex.")
+        editor = BorderlineEditor(duplicate_index=0)
+        approved = judged(8, title_ru="Лимиты Codex на тарифе Pro",
+                          summary_ru="У подписчиков снова доступна полная квота.")
+        with patch.object(editor, "judge", return_value=approved):
+            pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertEqual(editor.calls, 1)
+        self.assertFalse(self.select(llm=editor, cfg=CFG, automatic=True))
+        self.assertEqual(self.status(nid), "duplicate")
+
     def test_explicit_everyone_scope_survives_a_borderline_skip(self):
         self.collect("OpenAI сбросила лимиты Codex для всех пользователей",
                      "Всем пользователям уже сбросили лимиты Codex.")

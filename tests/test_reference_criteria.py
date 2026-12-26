@@ -1,7 +1,9 @@
 """Fresh reports and editorial decisions from independent feeds."""
+import io
+import json
 from unittest.mock import patch
 
-from newsbot import feeds, http, pipeline, render
+from newsbot import feeds, http, llm, pipeline, render
 from test_editorial import FakeEditor, StoreCase, iso, judged
 from test_news_recall import CFG
 from test_source_expansion import SOURCES
@@ -96,7 +98,8 @@ class AccessNews(StoreCase):
                 self.assertFalse(self.select(llm=editor, cfg=cfg, ordinary=False, automatic=True))
                 editor.profile_tag = "updated"
                 approved = judged(8, profile_tag=editor.profile_tag, title_ru="Компания изменила лимиты",
-                                  summary_ru="Правило затрагивает платные подписки.")
+                                  summary_ru=("На подписках доступно вдвое больше работы." if "doubles" in title
+                                              else "Правило затрагивает платные подписки."))
                 with patch.object(editor, "judge", return_value=approved):
                     pipeline.rerank_pending(self.store, [], cfg, editor, fast=True)
                 self.assertEqual(self.chosen_nids(llm=editor, cfg=cfg, ordinary=False, automatic=True), [nid])
@@ -327,32 +330,39 @@ class ReferenceTopics(StoreCase):
 
 
 class AccessCopy(StoreCase):
+    def response(self, data):
+        body = {"choices": [{"message": {"content": json.dumps(data)}}]}
+        return io.BytesIO(json.dumps(body).encode())
+
     def test_usage_allowance_cannot_be_reported_as_double_spending(self):
-        import json
-        from newsbot.llm import DeepSeek, LLMError
-        editor = DeepSeek(api_key="test", store=self.store, profile="Лимиты")
-        editor._resolved = "test"
-        item = dict(uid="quota", source_group="media", title="Anthropic doubles Claude usage for Pro",
-                    summary="Your usage goes twice as far on Pro.", url="https://example.org/news")
-        answer = judged(9, title_ru="На тарифе Pro изменились лимиты Claude")
-        for text in ("Anthropic удваивает расход квоты Claude на тарифе Pro.",
-                     "Использование расходуется вдвое медленнее."):
-            with patch.object(editor, "_chat", return_value=(json.dumps(dict(answer, summary_ru=text)), 10, 4)):
-                with self.assertRaises(LLMError):
-                    editor.judge(item)
-        correct = dict(answer, summary_ru="На тарифе Pro теперь доступно вдвое больше работы с Claude.")
-        with patch.object(editor, "_chat", return_value=(json.dumps(correct), 10, 4)):
-            self.assertEqual(editor.judge(item)["summary_ru"], correct["summary_ru"])
+        editor = llm.DeepSeek(api_key="test", store=self.store, profile="Лимиты")
+        self.store.kv_set("llm_model", "test")
+        correct = judged(9, title_ru="На тарифе Pro изменились лимиты Claude",
+                         summary_ru="На тарифе Pro теперь доступно вдвое больше работы с Claude.")
+        for title in ("Anthropic doubles Claude usage for Pro", "Anthropic удвоила лимиты Claude для тарифа Pro"):
+            item = dict(uid=title, source_group="media", title=title,
+                        summary="Your usage goes twice as far on Pro.", url="https://example.org/news")
+            for text in ("Anthropic удваивает расход квоты Claude на тарифе Pro.",
+                         "Использование расходуется вдвое медленнее.",
+                         "Расход токенов на тарифе Pro удвоился.",
+                         "На тарифе Pro токены списываются вдвое быстрее.",
+                         "Теперь квота заканчивается вдвое быстрее."):
+                for field in ("summary_ru", "title_ru"):
+                    answer = dict(correct, **{field: text})
+                    with self.subTest(title=title, field=field, text=text), patch(
+                            "urllib.request.urlopen", return_value=self.response(answer)):
+                        with self.assertRaises(llm.LLMError):
+                            editor.judge(item)
+            with patch("urllib.request.urlopen", return_value=self.response(correct)):
+                self.assertEqual(editor.judge(item)["summary_ru"], correct["summary_ru"])
 
     def test_discussion_headline_is_not_supplemented_by_claims_in_the_url_slug(self):
-        import json
-        from newsbot.llm import DeepSeek
-        editor = DeepSeek(api_key="test", profile="Новости")
-        editor._resolved = "test"
+        editor = llm.DeepSeek(api_key="test", store=self.store, profile="Новости")
+        self.store.kv_set("llm_model", "test")
         item = dict(uid="tip", source_group="community", source="hn_new", title="Streamer clones a game",
                     summary="", url="https://games.example/reaction-not-in-the-headline")
-        with patch.object(editor, "_chat", return_value=(json.dumps(judged(4)), 10, 4)) as chat:
+        with patch("urllib.request.urlopen", return_value=self.response(judged(4))) as wire:
             editor.judge(item)
-        prompt = chat.call_args.args[0][1]["content"]
+        prompt = json.loads(wire.call_args.args[0].data)["messages"][1]["content"]
         self.assertIn("games.example", prompt)
         self.assertNotIn("reaction-not-in-the-headline", prompt)

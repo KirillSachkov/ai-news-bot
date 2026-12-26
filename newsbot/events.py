@@ -219,8 +219,8 @@ _FEATURE = re.compile(
 _QUOTA_PRODUCT = r"(?:Codex|ChatGPT|Claude(?: Code)?|Gemini)"
 _QUOTA_ACTION = re.compile(
     r"(?P<maker>OpenAI|Anthropic|Google) (?:(?P<again>снова |повторно |again )?(?P<reset>сбросил[аи]?|обнулил[аи]?|восстановил[аи]?|"
-    r"has reset|resets?|restored)|удвоил[аи]?|увеличил[аи]?|урезал[аи]?|снизил[аи]?|"
-    r"double[sd]|raise[sd]|increase[sd]|reduce[sd]|cuts?) "
+    r"has reset|resets?|restored)|(?P<double>удвоил[аи]?|double[sd])|увеличил[аи]?|урезал[аи]?|снизил[аи]?|"
+    r"raise[sd]|increase[sd]|reduce[sd]|cuts?) "
     rf"(?:(?:лимиты (?:в |для )?|(?:usage |rate )?limits for )(?P<after>{_QUOTA_PRODUCT})|"
     rf"(?P<before>{_QUOTA_PRODUCT}) (?:usage limits|rate limits|limits|usage(?= for )))"
     r"(?P<detail>.*)", re.I)
@@ -307,7 +307,8 @@ def quota_change(item):
 
 def doubled_allowance(item):
     """Distinguish a provider doubling access from reported consumption."""
-    return bool(re.search(r"\bdouble[sd]\b", item.get("title") or "", re.I) and quota_change(item))
+    change = quota_change(item)
+    return bool(change and change["double"])
 
 
 def general_reset(change):

@@ -5,6 +5,63 @@ from test_news_recall import CFG
 
 
 class DistinctStories(StoreCase):
+    def test_translated_headlines_can_still_share_a_specific_claim_in_both_summaries(self):
+        original = self.add("AI model trained on a single laptop", summary="Solarfire powers Hazelhorse.")
+        recap = self.add("Новую модель обучили на ноутбуке", summary="Hazelhorse использует Solarfire.")
+        self.assertEqual(self.store.item(original)["story_id"], self.store.item(recap)["story_id"])
+
+    def test_different_projects_share_product_names_and_incidental_words_in_body(self):
+        memory = self.add("Harnessmem – One memory shared by Claude Code, Codex and other agents")
+        self.send(memory)
+        limits = self.add("Show HN: Allowance – Claude Code and Codex limits without touching credentials",
+                          summary="One of the risks with my last project, which I shared here, was duplication.")
+        group = self.store.item(limits)["story_id"]
+        self.assertIsNone(self.store.story_stats(group)["sent_nid"])
+        recap = self.add("Allowance: Track Codex and Claude Code limits locally")
+        self.assertEqual(self.store.item(recap)["story_id"], group)
+
+    def test_explicit_same_event_is_checked_even_if_method_was_not_recognised(self):
+        event = "boris cherny claude code cloud sessions"
+        self.send(self.add("Boris Cherny interview", verdict=judged(
+            8, event, title_ru="Борис Черный рассказал об удалённых сессиях",
+            summary_ru="Автор запускает задачи на серверах Anthropic.")))
+        self.add("How Boris Cherny uses Claude Code", verdict=judged(
+            7, event, title_ru="Рабочие приёмы разработчика", summary_ru="Автор запускает сессии в облаке."))
+        editor = FakeEditor(duplicate_index=0)
+        pipeline.check_repeats(self.store, [], CFG, editor)
+        self.assertFalse(self.chosen_nids(cfg=CFG, llm=editor, digest=True))
+
+    def test_followup_repeating_a_rendered_article_angle_stays_in_repeat_check(self):
+        from newsbot import render
+        from test_editorial import iso
+        quote = "I run my projects in the cloud."
+        method = "Борис Черный запускает проекты в облаке."
+        prior = self.store.add_item(dict(uid="author", source="author", source_group="media",
+            title="Interview with Boris Cherny", summary=quote, published=iso(1),
+            url="https://author.test/interview", extra={"author_article": True}))
+        verdict = judged(8, title_ru="Интервью с разработчиком", summary_ru="Автор обсудил работу над проектами.",
+                         excerpts=[quote], angles=[dict(kind="experience", text=method, evidence=quote)])
+        self.assertIn(method, render.item_card(self.store.item(prior), verdict))
+        pipeline.set_verdict(self.store, prior, verdict)
+        self.send(prior)
+        self.add("How Boris Cherny uses Claude Code", verdict=judged(
+            7, title_ru="Как разработчик работает с инструментом", summary_ru=method))
+        editor = FakeEditor(duplicate_index=0)
+        pipeline.check_repeats(self.store, [], CFG, editor)
+        self.assertFalse(self.chosen_nids(cfg=CFG, llm=editor, digest=True))
+
+    def test_retelling_of_method_already_shown_in_headline_is_not_a_new_workflow(self):
+        event = "boris cherny claude code cloud sessions"
+        method = "Борис Черный запускает Claude Code в облаке"
+        self.send(self.add("Boris Cherny interview: Claude Code cloud sessions", verdict=judged(
+            8, event, title_ru=method, summary_ru="Так разработчик проверяет сразу несколько проектов.")))
+        later = self.add("How Boris Cherny uses Claude Code", verdict=judged(
+            7, event, title_ru="Как разработчик работает с инструментом", summary_ru=method + "."))
+        editor = FakeEditor(duplicate_index=0)
+        pipeline.check_repeats(self.store, [], CFG, editor)
+        self.assertFalse(self.chosen_nids(cfg=CFG, llm=editor, digest=True))
+        self.assertEqual(self.status(later), "duplicate")
+
     def test_product_only_seed_cannot_absorb_interview_or_gateway(self):
         seed = self.add("Как я внедрял Claude Code в двух дизайн-отделах")
         gateway = self.add("Connect Claude Code to other models through an API gateway")
@@ -192,11 +249,11 @@ class PublicFeeds(StoreCase):
                 if name == "business_insider":
                     self.assertIn("AI now takes bookings", rows[0]["summary"])
 
-    def test_gallery_provides_real_examples_without_following_user_links_or_refreshing_the_contest(self):
+    def collect_gallery(self, works):
         import json
         from html import escape
         from unittest.mock import patch
-        from newsbot import feeds, http, render
+        from newsbot import feeds, http
         from test_editorial import iso
         from test_source_expansion import SOURCES
         source = SOURCES["openai_announcements"]
@@ -207,9 +264,7 @@ class PublicFeeds(StoreCase):
                 <link>https://community.openai.com/t/astra/{uid}</link><pubDate>{day}</pubDate></item>"""
         host = "astra-games.ycombinator.com"
         feed = "<rss><channel>" + entry(host, now, 1) + entry(host, iso(16), 2) + entry(host+".invalid", now, 3) + "</channel></rss>"
-        works = [dict(title="Lunar racetrack", description="Race a rover on the Moon", url="https://games.test/moon"),
-                 dict(title="External post", url="https://x.com/1")]
-        page = '<div data-page="' + escape(json.dumps(dict(props=dict(items=works, total=2)))) + '"></div>'
+        page = '<div data-page="' + escape(json.dumps(dict(props=dict(items=works, total=len(works))))) + '"></div>'
         def fetch(url, **kwargs):
             body = {source["url"]:feed, "https://astra-games.ycombinator.com/?sort=new":page}[url]
             return http.FetchResult(200, body.encode(), {})
@@ -218,6 +273,22 @@ class PublicFeeds(StoreCase):
         self.assertEqual(wire.call_count, 2)
         row = next(r for r in self.store.pending() if r["url"].endswith("/1"))
         self.assertEqual(row["published"], now)
+        return row
+
+    def test_gallery_skips_invalid_unicode_without_losing_other_works_or_feed_items(self):
+        row = self.collect_gallery([dict(title="Corrupt\ud800", url="https://games.test/bad"),
+                                    dict(title="Broken", description="\udfff", url="https://games.test/bad2"),
+                                    dict(title="Lunar racetrack", url="https://games.test/moon")])
+        self.assertIn("Lunar racetrack", row["summary"])
+        self.assertNotIn("Corrupt", row["summary"])
+        self.assertNotIn("Broken", row["summary"])
+        self.assertTrue(any(r["url"].endswith("/3") for r in self.store.pending()))
+
+    def test_gallery_provides_real_examples_without_following_user_links_or_refreshing_the_contest(self):
+        from newsbot import render
+        row = self.collect_gallery([dict(title="Lunar racetrack", description="Race a rover on the Moon",
+                                         url="https://games.test/moon"),
+                                    dict(title="External post", url="https://x.com/1")])
         self.assertIn("Lunar racetrack", row["summary"])
         self.assertNotIn("External post", row["summary"])
         self.assertTrue(all("Lunar racetrack" not in r["summary"] for r in self.store.pending() if r != row))
@@ -227,8 +298,70 @@ class PublicFeeds(StoreCase):
         self.assertEqual(self.chosen_nids(cfg=CFG, ordinary=False, automatic=True), [row["nid"]])
         self.assertIn('href="https://astra-games.ycombinator.com/', render.item_card(row, verdict))
 
+    def test_empty_markup_cannot_turn_a_prize_promotion_into_an_idea(self):
+        row = self.collect_gallery([dict(title=title, description="Prize", url="https://games.test/work")
+                                    for title in ("<b></b>", "&lt;i&gt;&lt;/i&gt;", "\u200b", "–")])
+        pipeline.set_verdict(self.store, row["nid"], judged(
+            8, post_score=9, rubric="story", title_ru="Анонсирован конкурс для участников",
+            summary_ru="Организаторы обещают призы авторам лучших работ."))
+        self.assertFalse(self.chosen_nids(cfg=CFG, automatic=True))
+        self.assertNotIn("Галерея работ", row["summary"])
+
 
 class WeeklyStories(StoreCase):
+    def test_project_messaging_matches_english_and_russian_paraphrases(self):
+        self.send(self.add("Claude adds cross-project messaging"))
+        text = self.poll("Claude Code теперь может обмениваться сообщениями между проектами",
+                         "Проекты Claude могут общаться друг с другом",
+                         "В Claude добавили поиск между проектами",
+                         "Codex adds cross-project messaging. Claude adds reminders.")
+        self.assertIn("Вероятно доставлено · 2", text)
+        self.assertIn("Недостаточно данных · 2", text)
+
+    def test_cross_project_messaging_in_claude_is_probable_only_for_the_specific_feature(self):
+        self.send(self.add("Anthropic Adds Cross-Project Messaging to Claude Apps in Beta"))
+        self.send(self.add("How I use Claude Code for multiple projects"))
+        text = self.poll("В Claude Code проектам разрешили общаться между собой",
+                         "У Claude Code теперь больше проектов",
+                         "В Codex проектам разрешили общаться между собой")
+        self.assertIn("Доставлено по ссылке · 0 · Вероятно доставлено · 1", text)
+        self.assertIn("вероятно №1", text)
+        self.assertIn("Недостаточно данных · 2", text)
+
+    def test_public_preview_counts_a_forwarded_post_once_and_survives_old_forwards(self):
+        from datetime import datetime, timezone
+        from newsbot import comparison
+        self.send(self.add("Independent article"))
+        message = {"text":"https://example.com/1",
+                   "forward_origin":{"type":"channel", "chat":{"username":"sample"}, "message_id":1,
+                                     "date":int(datetime.now(timezone.utc).timestamp())-3600}}
+        comparison.forwarded(self.store, dict(message, has_protected_content=True), {})
+        self.assertIn("Ссылок · 0", comparison.report(self.store))
+        comparison.forwarded(self.store, message, {})
+        self.assertIn("Ссылок · 1", comparison.report(self.store))
+        text = self.poll('<a href="https://example.com/1">источник</a>', "Текст без ссылок")
+        self.assertIn("Доставлено по ссылке · 1", text)
+        self.assertIn("Недостаточно данных · 1", text)
+        self.poll("Теперь без ссылки")
+        comparison.forwarded(self.store, message, {})
+        self.assertIn("Ссылок · 0", comparison.report(self.store))
+
+    def test_edit_replaces_exact_links_topics_and_event_even_when_last_link_disappears(self):
+        from newsbot import comparison
+        self.send(self.add("Independent article"))
+        self.send(self.add("Codex usage limits reset"))
+        before = self.poll('Видео <a href="https://example.com/1">источник</a>')
+        self.assertIn("Доставлено по ссылке · 1", before)
+        self.assertIn("Видео · 1", before)
+        after = self.poll('В Codex обнулили лимиты <a href="https://example.com/new">ссылка</a>')
+        self.assertIn("Ссылок · 1 · найдено 0", after)
+        self.assertIn("Доставлено по ссылке · 0 · Вероятно доставлено · 1", after)
+        self.assertNotIn("Видео ·", after)
+        linkless = self.poll("Другой пост без ссылки")
+        self.assertIn("Ссылок · 0", linkless)
+        self.assertIn("Недостаточно данных · 1", linkless)
+        self.assertIn("Перешли", comparison.forwarded(self.store, {"text":"https://t.me/sample/1"}, {})[0])
+
     def poll(self, *posts):
         from unittest.mock import patch
         from newsbot import comparison, http

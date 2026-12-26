@@ -666,10 +666,18 @@ def astra_examples():
         except ValueError:
             continue
         name, description = work.get("title"), work.get("description") or ""
-        if not isinstance(name, str) or not name.strip() or not isinstance(description, str):
+        if not isinstance(name, str) or not isinstance(description, str):
             continue
-        text = strip_html(name)[:70] + " – " + strip_html(description)[:160]
-        if not re.search(r"https?://", text, re.I):
+        # JSON may contain isolated surrogates which cannot be stored as UTF-8.
+        if any(re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]", value)
+               for value in (name, description, work["url"])):
+            continue
+        name = strip_html(html.unescape(name))[:70]
+        description = strip_html(html.unescape(description))[:160]
+        if not any(char.isalnum() for char in name):
+            continue
+        text = name + (" – " + description if description else "")
+        if not re.search(r"https?://|[<>]", text, re.I):
             examples.append(" ".join(text.split()))
         if len(examples) == 2:
             break

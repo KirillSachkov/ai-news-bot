@@ -301,5 +301,6 @@ def independent_followup(new, previous):
     """Keep unknown cases and previously reported methods in the editor's list."""
     return (new["subject"] in {"guide", "workflow", "gateway"} and new["methods"]
             and previous["subject"] in {"launch", "organization", "interview"}
+            and not (new["event"] and new["event"] == previous["event"])
             and new["methods"].isdisjoint(previous["methods"])
             and new["url"] != previous["url"])

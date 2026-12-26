@@ -10,6 +10,12 @@ from . import events
 _TOPICS = (
     ("browser", r"алис[ау]|яндекс|yandex", r"(?:управл|агент|control).{0,30}(?:браузер|browser)|браузер.{0,30}агент"),
     ("constitution", r"claude", r"(?:обнов|измен|updat|revis).{0,35}(?:constitution|конституци)"),
+    ("project_messaging", r"\bclaude\b",
+     r"\b(?:claude(?: code| apps?)? (?:adds?|now supports|introduces?|rolls? out) cross[ -]project messaging|"
+     r"(?:adds?|introduces?|launches?|rolls? out) cross[ -]project messaging (?:to|in|for) claude|"
+     r"claude(?: code)? (?:теперь )?(?:может |умеет |позволяет )?(?:обмен\w*|отправля\w*) сообщени\w* между проектами|"
+     r"(?:claude(?: code)? проектам|проекты claude(?: code)?) (?:теперь )?(?:разрешили|позволили|могут|научились) "
+     r"(?:общаться|переписываться|обмениваться сообщениями) (?:между собой|друг с другом))\b"),
     ("patient", r"чат-бот|chatbot|chatgpt|\bllms?\b",
      r"(?:медицинск|medical advice).{0,90}(?:спор|возраж|resistance)|push .{0,52}medical advice"),
     ("planning", r"черн[ыо]|cherny|claude code", r"roadmap|software singularity|планировани|программную сингулярность"),

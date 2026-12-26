@@ -207,6 +207,8 @@ def event_tokens(text):
 def recent_entry(row, verdict):
     verdict = verdict or {}
     identity = headlines.identity(row)
+    title, paragraphs = render.repeat_copy(row, verdict) or ("", [])
+    angles = [text for _, text, _ in render.article_angles(row, verdict)]
     return {
         "nid": row.get("nid"),
         "story_id": row.get("story_id"),
@@ -215,7 +217,7 @@ def recent_entry(row, verdict):
         "identity": identity,
         "subject": headlines.subject(row.get("title") or "", identity),
         "url": canonical_url(row.get("url")),
-        "methods": headlines.methods(str(verdict.get("summary_ru") or "")),
+        "methods": headlines.methods(" ".join([title, *paragraphs, *angles])),
         "article": bool((row.get("extra") or {}).get("author_article")),
         "card": (row, verdict),
         "event": event_tokens(verdict.get("event")),

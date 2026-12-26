@@ -927,6 +927,7 @@ class Store:
             signature = "@" + event
         elif kind:
             signature = kind + "|" + signature
+        mine = set(signature.rpartition("|")[2].split())
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(minutes=window_minutes)).isoformat(timespec="seconds")
 
@@ -947,6 +948,13 @@ class Store:
                 # because the same people and products are named.
                 other_kind, _, words = (row["signature"] or "").rpartition("|")
                 if kind != other_kind:
+                    continue
+                theirs = set(words.split())
+                common = mine & theirs
+                distinct = common - _COMMON_ENTITIES - _GENERIC_TOKENS
+                # Incidental matches in the abstracts cannot identify two
+                # projects whose headlines share only the same brands.
+                if not distinct and common & _COMMON_ENTITIES:
                     continue
                 try:
                     core = set(json.loads(row["entities"] or "[]"))
@@ -975,10 +983,6 @@ class Store:
                     # Apple interview and a Russian 5G item once landed in the
                     # same story: unrelated sentences in one language share a
                     # lot of letters in sorted order.
-                    mine = set(signature.rpartition("|")[2].split())
-                    theirs = set(words.split())
-                    common = mine & theirs
-                    distinct = common - _COMMON_ENTITIES - _GENERIC_TOKENS
                     if len(common) >= 3 and distinct:
                         # An extended headline can quote almost the whole
                         # shorter claim while the two abstracts barely overlap.

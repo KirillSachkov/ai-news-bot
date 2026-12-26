@@ -55,13 +55,21 @@ def prune(store):
         store.db.execute("DELETE FROM comparison_topics WHERE stamp < ?", (start,))
 
 
-def record(store, channel, post, stamp, urls, kind, topics=(), text=""):
+def record(store, channel, post, stamp, urls, kind, topics=(), text=None):
+    """Public previews replace the whole post. A forward may arrive before the first poll."""
     with store.db:
+        if kind == "reference" or text is not None:
+            store.db.execute("DELETE FROM comparison_links WHERE channel=? AND post=?", (channel, post))
+            store.db.execute("DELETE FROM comparison_topics WHERE channel=? AND post=?", (channel, post))
+            store.db.execute("DELETE FROM comparison_events WHERE channel=? AND post=?", (channel, post))
+        elif store.db.execute("SELECT 1 FROM comparison_links WHERE channel=? AND post=?",
+                              (channel, post)).fetchone():
+            return
         store.db.executemany("INSERT OR IGNORE INTO comparison_links VALUES (?,?,?,?,?)",
                              [(channel, post, stamp, url, kind) for url in urls or [""]])
         if kind == "reference":
-            label = event_label(text)
-            store.db.execute("INSERT OR REPLACE INTO comparison_events VALUES (?,?,?,?)",
+            label = event_label(text or "")
+            store.db.execute("INSERT INTO comparison_events VALUES (?,?,?,?)",
                              (channel, post, stamp, label))
         store.db.executemany("INSERT OR IGNORE INTO comparison_topics VALUES (?,?,?,?,?)",
                              [(channel, post, stamp, kind, topic) for topic in topics])

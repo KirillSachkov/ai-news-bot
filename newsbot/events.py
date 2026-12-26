@@ -81,8 +81,14 @@ def normalized_title(title):
 def identity(item):
     """Typed keys never participate in loose entity or word-set matching."""
     title = normalized_title(item.get("title"))
-    if quota_change(item):
-        return "access:" + title.casefold().rstrip(".!")
+    change = quota_change(item)
+    if change:
+        if not change["reset"]:
+            return "access:" + title.casefold().rstrip(".!")
+        if general_reset(change):
+            prefix = "reset:again:" if change["again"] else "reset:"
+            return prefix + (change["before"] or change["after"]).casefold()
+        return "reset:" + title.casefold().rstrip(".!")
     model = _MODEL.search(title)
     access = _ACCESS.search(title)
     if not (model or access or re.search(r"\b(outage|incident|disruption|degraded|resolved|сбой)\b", title, re.I)):
@@ -126,11 +132,9 @@ def identity(item):
     return "related:" + title.casefold()
 
 
-def official_copy(item, source):
-    """Only direct, dated publisher announcements can supply a free card."""
+def publisher_link(item, source):
+    """Match the article to its feed, including the optional www prefix."""
     from urllib.parse import urlsplit
-    if not (source.get("official") and source.get("type") in ("rss", "listing") and item.get("published")):
-        return None
     try:
         feed = urlsplit(source.get("url") or "")
         link = urlsplit(item.get("url") or "")
@@ -138,6 +142,16 @@ def official_copy(item, source):
         return None
     if (link.scheme != "https" or not link.hostname or link.username
             or link.hostname.removeprefix("www.") != (feed.hostname or "").removeprefix("www.")):
+        return None
+    return link
+
+
+def official_copy(item, source):
+    """Only direct, dated publisher announcements can supply a free card."""
+    if not (source.get("official") and source.get("type") in ("rss", "listing") and item.get("published")):
+        return None
+    link = publisher_link(item, source)
+    if not link:
         return None
     title = normalized_title(item.get("title"))
     if len(title) > 180 or len(title.split()) > 25 or re.search(r"https?://|[<>]|\.\.\.|…", title):
@@ -204,7 +218,7 @@ _FEATURE = re.compile(
 
 _QUOTA_PRODUCT = r"(?:Codex|ChatGPT|Claude(?: Code)?|Gemini)"
 _QUOTA_ACTION = re.compile(
-    r"(?P<maker>OpenAI|Anthropic|Google) (?:(?P<reset>сбросил[аи]?|обнулил[аи]?|восстановил[аи]?|"
+    r"(?P<maker>OpenAI|Anthropic|Google) (?:(?P<again>снова |повторно |again )?(?P<reset>сбросил[аи]?|обнулил[аи]?|восстановил[аи]?|"
     r"has reset|resets?|restored)|удвоил[аи]?|увеличил[аи]?|урезал[аи]?|снизил[аи]?|"
     r"double[sd]|raise[sd]|increase[sd]|reduce[sd]|cuts?) "
     rf"(?:(?:лимиты (?:в |для )?|(?:usage |rate )?limits for )(?P<after>{_QUOTA_PRODUCT})|"
@@ -213,7 +227,8 @@ _QUOTA_ACTION = re.compile(
 _OWNERS = {"codex": "openai", "chatgpt": "openai", "claude": "anthropic",
            "claude code": "anthropic", "gemini": "google"}
 _QUOTA_DOUBT = re.compile(r"\b(?:опроверг\w*|фейк\w*|ошибочн\w*|отменил\w*|якобы|"
-                          r"denied|false|hoax|fake|incorrect|retract\w*|yesterday|last week|вчера|на прошлой неделе)\b", re.I)
+                          r"неподтвержд\w*|назад|вспомина\w*|ранее|denied|false|hoax|fake|incorrect|retract\w*|"
+                          r"yesterday|last week|вчера|на прошлой неделе)\b", re.I)
 
 
 def quota_change(item):
@@ -238,33 +253,44 @@ def quota_change(item):
     return None
 
 
+def general_reset(change):
+    detail = change["detail"].casefold()
+    return detail in ("", " для всех", " для всех пользователей", " for everyone",
+                      " for all", " for all users", " for all subscribers") or detail.startswith(" и ")
+
+
 def reset_notice(item, source):
-    """Only unqualified resets with supporting feed text can supply a template."""
-    from urllib.parse import urlsplit
+    """Accept only a complete statement about users in the publisher's own feed."""
     reset = quota_change(item)
-    if (not reset or not reset["reset"] or (reset["detail"] and not reset["detail"].startswith(" и "))
+    if (not reset or not reset["reset"] or not general_reset(reset)
             or source.get("type") != "rss" or not item.get("published")):
         return None
-    description = normalized_title(item.get("summary")).casefold()
-    description = description.replace(normalized_title(item.get("title")).casefold(), "")
-    if not re.search(r"сбросили|обнулили|дополнительн\w* объ[её]м|limits (?:were|have been) reset|fresh quota",
-                     description):
-        return None
-    try:
-        feed = urlsplit(source.get("url") or "")
-        link = urlsplit(item.get("url") or "")
-    except ValueError:
-        return None
-    if (link.scheme != "https" or not link.hostname or link.netloc != link.hostname
-            or link.hostname.removeprefix("www.") != (feed.hostname or "").removeprefix("www.")):
+    link = publisher_link(item, source)
+    if not link or link.netloc != link.hostname:
         return None
     maker, product = reset["maker"], reset["before"] or reset["after"]
+    # A teaser can end with a link back to the same article. Neither a repeated
+    # headline nor an isolated verb confirms the scope of a reset.
+    description = normalized_title(item.get("summary")).casefold()
+    title = normalized_title(item.get("title")).casefold()
+    if description.endswith(title):
+        description = re.sub(r" подробнее на [\w .-]+ ?:$", "", description[:-len(title)].strip())
+    if not re.fullmatch(
+            r"пользователи (?:получат|получили) дополнительный объ[её]м работы(?: с ии-агентом)?|"
+            rf"(?:всем )?пользователям (?:уже )?(?:сбросили|обнулили) лимиты(?: (?:в )?{re.escape(product.casefold())})?|"
+            r"(?:all )?(?:users|subscribers) (?:get|received) a fresh quota(?: for the holidays)?|"
+            r"(?:usage )?limits (?:were|have been) reset for (?:every account|everyone|all users)",
+            description.rstrip(".!")):
+        return None
     text = f"По сообщению {link.hostname}, компания {maker} восстановила доступный объём работы в {product}."
-    if reset["detail"]:
-        when = reset["detail"].lower().partition("сброс ")[2]
+    detail = reset["detail"].casefold()
+    if detail.startswith(" и "):
+        when = detail.partition("сброс ")[2]
         text += f" Ещё один сброс ожидается {when}."
-    return dict(score=8, verdict="send", rubric="industry", event=f"{maker} resets {product} usage limits",
-                title_ru=f"В {product} сбросили лимиты", summary_ru=text)
+    again = "снова " if reset["again"] else ""
+    event = f"{maker} resets {product} usage limits" + (" again" if again else "")
+    return dict(score=8, verdict="send", rubric="industry", event=event,
+                title_ru=f"В {product} {again}сбросили лимиты", summary_ru=text)
 
 
 def feature_report(item):

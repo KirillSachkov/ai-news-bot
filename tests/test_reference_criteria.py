@@ -8,7 +8,12 @@ from test_source_expansion import SOURCES
 
 
 class BorderlineEditor(FakeEditor):
+    def __init__(self, duplicate_index=None):
+        super().__init__(duplicate_index)
+        self.judged = []
+
     def judge(self, item, group=None):
+        self.judged.append(item["title"])
         return judged(6, post_score=5, rubric="industry", summary_ru="")
 
 
@@ -17,14 +22,14 @@ class AccessNews(StoreCase):
     summary = "Пользователи получат дополнительный объём работы с ИИ-агентом."
     sources = [SOURCES["the_geek"]]
 
-    def collect(self, title=None, summary=None, host="the-geek.ru", age=1):
+    def collect(self, title=None, summary=None, host="the-geek.ru", age=1, path="reset"):
         body = f"""<rss><channel><item><title>{title or self.title}</title>
-            <link>https://{host}/news/reset</link><pubDate>{iso(age)}</pubDate>
+            <link>https://{host}/news/{path}</link><pubDate>{iso(age)}</pubDate>
             <description>{self.summary if summary is None else summary}</description>
             </item></channel></rss>"""
         with patch.object(feeds, "fetch", return_value=http.FetchResult(200, body.encode(), {})):
             pipeline.collect(self.store, self.sources, CFG)
-        return next(r["nid"] for r in self.store.pending() if r["source"] == "the_geek")
+        return next(r["nid"] for r in self.store.pending() if r["source"] == self.sources[0]["name"])
 
     def test_limit_reset_survives_borderline_skip_and_becomes_an_urgent_card(self):
         nid = self.collect(age=11)
@@ -78,20 +83,22 @@ class AccessNews(StoreCase):
         self.assertFalse(options["silent"])
 
     def test_mass_quota_change_gets_early_assessment_and_needs_editor_copy(self):
-        from test_editorial import FakeJudge
         for title in ("Anthropic doubles Claude usage for Pro and Max subscribers until January",
                       "OpenAI урезала лимиты для Codex на тарифе Plus",
                       "Google raised Gemini usage limits for paid users"):
             with self.subTest(title=title):
                 nid = self.add(title)
                 rival = self.add("New AI model benchmark OpenAI Gemini ChatGPT benchmark for developers")
-                editor = FakeJudge()
+                editor = BorderlineEditor()
                 cfg = dict(CFG, llm_fast_max_per_cycle=1)
                 pipeline.rerank_pending(self.store, [], cfg, editor, fast=True)
-                self.assertEqual(list(editor.judged), [title])
+                self.assertEqual(editor.judged, [title])
                 self.assertFalse(self.select(llm=editor, cfg=cfg, ordinary=False, automatic=True))
-                pipeline.set_verdict(self.store, nid, judged(
-                    8, title_ru="Компания изменила лимиты", summary_ru="Правило затрагивает платные подписки."))
+                editor.profile_tag = "updated"
+                approved = judged(8, profile_tag=editor.profile_tag, title_ru="Компания изменила лимиты",
+                                  summary_ru="Правило затрагивает платные подписки.")
+                with patch.object(editor, "judge", return_value=approved):
+                    pipeline.rerank_pending(self.store, [], cfg, editor, fast=True)
                 self.assertEqual(self.chosen_nids(llm=editor, cfg=cfg, ordinary=False, automatic=True), [nid])
                 for i in (nid, rival):
                     self.store.mark(i, "rejected")
@@ -109,17 +116,84 @@ class AccessNews(StoreCase):
             pipeline.rerank_pending(self.store, self.sources, CFG, editor)
         self.assertFalse(self.select(llm=editor, cfg=CFG, automatic=True))
 
-    def test_denial_in_body_cannot_become_a_card_from_the_headline(self):
-        self.collect(summary="Редакция опровергла сообщение о сбросе лимитов.")
+    def test_denials_recollections_and_anecdotes_cannot_confirm_a_mass_reset(self):
+        for i, summary in enumerate((
+            "Редакция опровергла сообщение о сбросе лимитов.",
+            "По неподтверждённым данным, пользователям сбросили лимиты Codex.",
+            "Месяц назад всем пользователям сбросили лимиты Codex. Вспоминаем эту акцию.",
+            "Читатель рассказал, что ему одному сбросили лимиты Codex.",
+            "Всем пользователям сбросили лимиты Claude.",
+            "Пользователи требуют, чтобы им сбросили лимиты.",
+            "Пользователям сбросили лимиты только в США на тарифе Pro.",
+        )):
+            with self.subTest(summary=summary):
+                self.collect("OpenAI сбросила лимиты Codex", summary, path=str(i))
+                editor = BorderlineEditor()
+                pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+                self.assertFalse(self.select(llm=editor, cfg=CFG, automatic=True))
+
+    def test_explicit_everyone_scope_survives_a_borderline_skip(self):
+        self.collect("OpenAI сбросила лимиты Codex для всех пользователей",
+                     "Всем пользователям уже сбросили лимиты Codex.")
+        self.collect("Anthropic resets Claude usage limits for everyone",
+                     "All subscribers get a fresh quota.", path="another")
+        editor = BorderlineEditor()
+        for _ in range(2):
+            pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertEqual(len(self.select(llm=editor, cfg=CFG, digest=True)), 2)
+
+    def test_two_paraphrases_of_the_same_reset_only_take_one_place(self):
+        self.collect("OpenAI сбросила лимиты Codex")
+        self.collect("OpenAI обнулила лимиты Codex", path="second")
+        editor = BorderlineEditor()
+        for _ in range(2):
+            pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertEqual(len(self.select(llm=editor, cfg=CFG, digest=True)), 1)
+
+    def test_explicit_second_reset_is_checked_separately_from_the_first(self):
+        self.send(self.add("OpenAI сбросила лимиты Codex"))
+        nid = self.collect("OpenAI снова сбросила лимиты Codex")
         editor = BorderlineEditor()
         pipeline.rerank_pending(self.store, self.sources, CFG, editor)
-        self.assertFalse(self.select(llm=editor, cfg=CFG, automatic=True))
+        self.assertEqual(editor.calls, 1)
+        self.assertEqual(self.chosen_nids(llm=editor, cfg=CFG, automatic=True), [nid])
 
     def test_lookalike_host_cannot_supply_a_template(self):
         self.collect(host="the-geek.ru.example.org")
         editor = BorderlineEditor()
         pipeline.rerank_pending(self.store, self.sources, CFG, editor)
         self.assertFalse(self.select(llm=editor, cfg=CFG, automatic=True))
+
+    def test_official_reset_without_evidence_cannot_use_access_announcement(self):
+        from test_editorial import FakeJudge
+        self.sources = [SOURCES["openai_news"]]
+        self.collect("OpenAI resets Codex usage limits", "", "openai.com")
+        editor = FakeJudge(error="editor budget exhausted")
+        pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertFalse(pipeline.select_due(self.store, self.sources, CFG, llm=editor, automatic=True))
+
+    def test_official_reset_waits_for_the_repeat_check(self):
+        from newsbot.llm import LLMError
+        self.sources = [SOURCES["openai_news"]]
+        self.send(self.add("Unrelated news"))
+        nid = self.collect("OpenAI resets Codex usage limits", "Usage limits have been reset for every account.",
+                           "openai.com")
+        editor = BorderlineEditor()
+        with patch.object(editor, "same_story", side_effect=LLMError("editor budget exhausted")):
+            pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertFalse(pipeline.select_due(self.store, self.sources, CFG, llm=editor, automatic=True))
+        pipeline.check_repeats(self.store, self.sources, CFG, editor)
+        (_, urgent, row), = pipeline.select_due(self.store, self.sources, CFG, llm=editor, automatic=True)
+        self.assertEqual((row["nid"], urgent), (nid, True))
+
+    def test_digest_preference_applies_to_plain_english_limits(self):
+        from newsbot import preferences
+        self.collect("OpenAI resets Codex limits", "Limits were reset for every account.")
+        editor = BorderlineEditor()
+        pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        preferences.save(self.store, "Лимиты только в дайджест")
+        self.assertFalse(self.select(llm=editor, cfg=CFG, automatic=True))
+        self.assertTrue(self.select(llm=editor, cfg=CFG, digest=True))
 
     def test_priority_does_not_override_settings_or_budgets(self):
         from newsbot import preferences
@@ -143,7 +217,6 @@ class AccessNews(StoreCase):
 
 class ReferenceTopics(StoreCase):
     def test_independent_examples_reach_editor_ahead_of_generic_keyword_hits(self):
-        from test_editorial import FakeJudge
         for title in (
             "Malicious Agent Skills on Skills.sh Drop a Windows Stealer",
             "Роботы Figure научились мыть посуду друг у друга",
@@ -160,18 +233,17 @@ class ReferenceTopics(StoreCase):
                 nid = self.add(title)
                 rival = self.add("AI model OpenAI Gemini benchmark for developers")
                 self.store.kv_set("editor_shortlist_turn", 0)
-                editor = FakeJudge()
+                editor = BorderlineEditor()
                 pipeline.rerank_pending(self.store, [], dict(CFG, llm_fast_max_per_cycle=1,
                                         pending_scan_limit=1), editor, fast=True)
-                self.assertEqual(list(editor.judged), [title])
+                self.assertEqual(editor.judged, [title])
                 for i in (nid, rival):
                     self.store.mark(i, "rejected")
 
     def test_routine_builds_do_not_take_the_story_slot_for_an_incidental_mention(self):
-        from test_editorial import FakeJudge
         title = "Anthropic updates Claude's constitution"
         self.add(title)
         self.add("T3 Code Nightly 0.1.18-nightly.20261221", summary="Increased Codex usage limits shown in UI.")
-        editor = FakeJudge()
+        editor = BorderlineEditor()
         pipeline.rerank_pending(self.store, [], dict(CFG, llm_fast_max_per_cycle=1, pending_scan_limit=1), editor, fast=True)
-        self.assertEqual(list(editor.judged), [title])
+        self.assertEqual(editor.judged, [title])

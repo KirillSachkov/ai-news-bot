@@ -139,6 +139,21 @@ class AccessNews(StoreCase):
         pipeline.rerank_pending(self.store, self.sources, CFG, editor)
         self.assertEqual(self.chosen_nids(llm=editor, cfg=CFG, ordinary=False, automatic=True), [nid])
 
+    def test_relative_reset_time_counts_against_freshness_at_judgment_and_delivery(self):
+        from datetime import datetime, timedelta, timezone
+        nid = self.collect("OpenAI сбросила лимиты Codex", "9 часов назад пользователям сбросили лимиты Codex.", age=2)
+        editor = BorderlineEditor()
+        pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertEqual(self.chosen_nids(llm=editor, cfg=CFG, automatic=True), [nid])
+        later = datetime.now(timezone.utc) + timedelta(hours=2)
+        with patch.object(pipeline, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = later
+            self.assertFalse(self.select(llm=editor, cfg=CFG, automatic=True))
+        self.collect("Anthropic resets Claude limits", "9 hours ago limits were reset for everyone.",
+                     age=10, path="old")
+        pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertEqual(editor.judged, ["OpenAI сбросила лимиты Codex"])
+
     def test_explicit_everyone_scope_survives_a_borderline_skip(self):
         self.collect("OpenAI сбросила лимиты Codex для всех пользователей",
                      "Всем пользователям уже сбросили лимиты Codex.")

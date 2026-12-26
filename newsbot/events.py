@@ -232,8 +232,22 @@ _QUOTA_DOUBT = re.compile(r"\b(?:опроверг\w*|фейк\w*|ошибочн\
 
 
 _RECENT_TIME = re.compile(
-    r"^(?:(?:только что|сегодня|сейчас)|(?:полчаса|час|[1-9]\d? минут[уы]?|[1-9] час(?:а|ов)?) назад|"
-    r"(?:an? hour|[1-9]\d? minutes?|[1-9] hours?) ago)[, ]+", re.I)
+    r"^(?:только что|сегодня|сейчас|(?P<half>полчаса назад)|(?P<hour>час назад|an? hour ago)|"
+    r"(?P<count>[1-9]\d?) (?:(?P<minutes>минут[уы]? назад|minutes? ago)|час(?:а|ов)? назад|hours? ago))[, ]+", re.I)
+
+
+def quota_delay_hours(item):
+    """Time from the reported action to publication, for explicit relative timestamps."""
+    when = _RECENT_TIME.match((item.get("summary") or "").strip())
+    if not when or not quota_change(item):
+        return 0
+    if when["count"]:
+        return int(when["count"]) / (60 if when["minutes"] else 1)
+    if when["half"]:
+        return 0.5
+    return 1 if when["hour"] else 0
+
+
 _REPEAT_RESET = re.compile(
     r"\b(?:снова|повторно|во второй раз) (?:сбросил\w*|обнулил\w*|восстановил\w*) лимиты|"
     r"\b(?:это|состоялся|произош[её]л) (?:уже )?(?:второй|повторный) сброс\b|"

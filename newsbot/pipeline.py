@@ -566,9 +566,12 @@ def too_old_to_send(item, cfg):
     published = item_age_hours(item)
     if published is None or not earliest <= published <= limit:
         return True
+    delay = headlines.quota_delay_hours(item)
+    if published + delay > limit:
+        return True
     if "original_published" in item:
         original = item_age_hours({"published": item["original_published"]})
-        if original is None or not earliest <= original <= limit:
+        if original is None or original < earliest or original + delay > limit:
             return True
     age = freshness_age(item)
     return age is None or not earliest <= age <= limit

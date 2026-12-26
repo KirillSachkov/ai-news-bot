@@ -303,6 +303,7 @@ _GENERIC_TOKENS = {
 _COMMON_ENTITIES = {
     "openai", "anthropic", "claude", "chatgpt", "gpt", "google", "deepmind",
     "microsoft", "meta", "nvidia", "apple", "amazon", "gemini", "copilot",
+    "code", "claude-code", "codex", "opus", "sonnet", "haiku", "cursor", "deepseek",
     "llama", "mistral", "huggingface", "hugging", "face", "grok", "xai",
 }
 
@@ -897,7 +898,7 @@ class Store:
         """
         # Title plus the opening of the summary: a full abstract adds dozens
         # of generic technical words that drown the identifying names.
-        from .events import identity
+        from .events import identity, subject
         event = identity({"title": title, "summary": summary})
         entities = entity_tokens(title, (summary or "")[:300])
         signature = " ".join(sorted(
@@ -906,8 +907,11 @@ class Store:
         # Let the semantic repeat check decide across distinct articles.
         if author_url:
             event = "article:" + canonical_url(author_url)
+        kind = subject(title, event)
         if event:
             signature = "@" + event
+        elif kind:
+            signature = kind + "|" + signature
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(minutes=window_minutes)).isoformat(timespec="seconds")
 
@@ -923,6 +927,11 @@ class Store:
                     if signature == row["signature"]:
                         best_id = row["story_id"]
                         break
+                    continue
+                # Old untyped seeds cannot absorb a specific action just
+                # because the same people and products are named.
+                other_kind, _, words = (row["signature"] or "").rpartition("|")
+                if kind != other_kind:
                     continue
                 try:
                     core = set(json.loads(row["entities"] or "[]"))
@@ -942,7 +951,7 @@ class Store:
                     # count alone merged 71 papers into one "story".
                     # Beyond that, two shared names are evidence only when one
                     # of them is not a household name.
-                    if overlap >= 0.5 and (len(shared) >= 3 or rare):
+                    if overlap >= 0.5 and rare:
                         rank = 1.0 + overlap + 0.5 * len(rare)
                 if rank == 0.0 and signature and row["signature"]:
                     # Word-set overlap, not string similarity. Comparing two
@@ -951,10 +960,15 @@ class Store:
                     # Apple interview and a Russian 5G item once landed in the
                     # same story: unrelated sentences in one language share a
                     # lot of letters in sorted order.
-                    mine = set(signature.split())
-                    theirs = set(row["signature"].split())
+                    mine = set(signature.rpartition("|")[2].split())
+                    theirs = set(words.split())
                     common = mine & theirs
-                    if len(common) >= 3:
+                    distinct = common - _COMMON_ENTITIES - _GENERIC_TOKENS
+                    if len(common) >= 3 and distinct:
+                        # An extended headline can quote almost the whole
+                        # shorter claim while the two abstracts barely overlap.
+                        if len(distinct) >= 4 and len(common) >= .8 * min(len(mine), len(theirs)):
+                            rank = .8
                         union = mine | theirs
                         jaccard = len(common) / float(len(union) or 1)
                         if jaccard >= fuzzy:

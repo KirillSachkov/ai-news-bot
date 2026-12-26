@@ -206,12 +206,16 @@ def event_tokens(text):
 
 def recent_entry(row, verdict):
     verdict = verdict or {}
+    identity = headlines.identity(row)
     return {
         "nid": row.get("nid"),
         "story_id": row.get("story_id"),
         "title": row.get("title") or "",
         "title_ru": str(verdict.get("title_ru") or ""),
-        "identity": headlines.identity(row),
+        "identity": identity,
+        "subject": headlines.subject(row.get("title") or "", identity),
+        "url": canonical_url(row.get("url")),
+        "methods": headlines.methods(str(verdict.get("summary_ru") or "")),
         "article": bool((row.get("extra") or {}).get("author_article")),
         "card": (row, verdict),
         "event": event_tokens(verdict.get("event")),
@@ -270,13 +274,16 @@ def matches_recent(row, verdict, recent):
             continue
         if mine["story_id"] and other["story_id"] == mine["story_id"]:
             return other
+        if headlines.independent_followup(mine, other):
+            continue
         if mine["identity"] and other.get("identity"):
             if mine["identity"] == other["identity"]:
                 return other
             continue
         if mine["article"] and other.get("article"):
             continue
-        if _names_nothing_new(mine_event, other["event"] - _EVENT_VERBS):
+        if ((mine_event & other["event"]) - _COMMON_ENTITIES - _EVENT_VERBS
+                and _names_nothing_new(mine_event, other["event"] - _EVENT_VERBS)):
             return other
         rare = (mine["entities"] & other["entities"]) - _COMMON_ENTITIES
         if len(rare) >= 2 and _names_nothing_new(mine["entities"], other["entities"]):
@@ -454,13 +461,16 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
         if remaining <= 0:
             break
         other = None
-        if recent:
+        # Leave every plausible retelling in the list, with contiguous indices.
+        entry = recent_entry(row, verdict)
+        comparable = [r for r in recent if not headlines.independent_followup(entry, r)]
+        if comparable:
             if calls >= limit:
                 break
             calls += 1
             try:
                 with http.request_budget(remaining):
-                    duplicate_index = llm.same_story(row, verdict, recent)
+                    duplicate_index = llm.same_story(row, verdict, comparable)
             except Exception as exc:
                 denied = str(exc) == "editor budget exhausted"
                 if denied:
@@ -482,8 +492,8 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
                 if denied:
                     return calls - 1
                 continue
-            if duplicate_index is not None and 0 <= duplicate_index < len(recent):
-                other = recent[duplicate_index]
+            if duplicate_index is not None and 0 <= duplicate_index < len(comparable):
+                other = comparable[duplicate_index]
                 if distinct_activity(row, verdict, other, recent):
                     other = None
         save_repeat_state(store, row["nid"], last_id, other["nid"] if other else None)

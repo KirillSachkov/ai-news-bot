@@ -226,3 +226,79 @@ class PublicFeeds(StoreCase):
         pipeline.set_verdict(self.store, row["nid"], verdict)
         self.assertEqual(self.chosen_nids(cfg=CFG, ordinary=False, automatic=True), [row["nid"]])
         self.assertIn('href="https://astra-games.ycombinator.com/', render.item_card(row, verdict))
+
+
+class WeeklyStories(StoreCase):
+    def poll(self, *posts):
+        from unittest.mock import patch
+        from newsbot import comparison, http
+        from test_editorial import iso
+        page = "".join(f'<div data-post="sample/{i}"><div class="tgme_widget_message_text">{body}</div>'
+                       f'<time datetime="{iso(1)}"></time></div>' for i, body in enumerate(posts, 1))
+        with patch.object(http, "fetch", return_value=http.FetchResult(200, page.encode(), {})):
+            comparison.poll(self.store, {"comparison_channels":["sample"]})
+        return comparison.report(self.store)
+
+    def test_exact_and_possible_delivery_are_separate_and_posts_stay_out_of_news(self):
+        self.add("OpenAI: Sound System Card", verdict=judged(2), status="rejected")
+        self.send(self.add("Sound generation in ChatGPT and Codex"))
+        self.send(self.add("OpenAI releases GPT-6.2 Cyber"))
+        self.send(self.add("Introducing GPT-6.3"))
+        pending = self.store.pending()
+        text = self.poll('OpenAI добавила генерацию звука в ChatGPT и Codex. SecretMarker '
+                         '<a href="https://example.com/1">источник</a>',
+                         'OpenAI показали GPT-6.2 Cyber – SecretMarker',
+                         'OpenAI показали GPT-6.4 Cyber',
+                         'Просто обсуждаем ChatGPT',
+                         'OpenAI показали GPT-6.2 Cyber. В Codex сбросили лимиты.')
+        self.assertIn("Ссылок · 1 · найдено 1 · доставлено 0", text)
+        self.assertIn("редактор пропустил", text)
+        self.assertIn("Вероятно доставлено · 2", text)
+        self.assertIn("№2", text)
+        self.assertIn("№3", text)
+        self.assertNotIn("№4", text)
+        self.assertIn("Не найдено · 1", text)
+        self.assertIn("Недостаточно данных · 1", text)
+        self.assertIn("Неоднозначно · 1", text)
+        self.assertNotIn("Медиана", text)
+        self.assertNotIn("SecretMarker", text + "".join(self.store.db.iterdump()))
+        self.assertEqual(self.store.pending(), pending)
+
+    def test_weekly_distinguishes_sent_example_from_expiry_grouping_and_review(self):
+        article = self.add("Claude Code и работа с агентами")
+        self.send(article)
+        self.add("Claude Code и работа с агентами", status="expired")
+        self.add("Codex usage limits reset", status="stale")
+        self.add("Anthropic updates Claude’s constitution", verdict=judged(4), status="rejected")
+        self.send(self.add("Study: chatbots change medical advice under patient resistance"))
+        self.send(self.add("Quoting Boris Cherny", summary="For Claude Code, we finished our six-month roadmap in weeks."))
+        text = self.poll('Ссылка на интервью <a href="https://example.com/2">источник</a>',
+                         "В Codex обнулили лимиты", "Anthropic обновила конституцию Claude",
+                         "Чат-боты меняют медицинские советы, если пациент начинает спорить",
+                         "Создатель Claude Code Борис Черный рассказал о сокращении сроков планирования")
+        self.assertIn("в группе отправлена №1", text)
+        self.assertIn("истёк срок публикации · без оценки", text)
+        self.assertIn("редактор пропустил · 4/10", text)
+        self.assertIn("Вероятно доставлено · 2", text)
+
+    def test_new_product_and_version_survive_translation_but_different_actions_do_not(self):
+        self.send(self.add("Asterion releases NightOwl-2.7"))
+        self.send(self.add("How to prompt Claude Opus 5.6 according to its guide"))
+        text = self.poll("Представили NightOwl 2.7", "Вышла NightOwl 2.8",
+                         "Вышла Claude Opus 5.6", "Руководство по настройке Claude Opus 5.6")
+        self.assertIn("Вероятно доставлено · 2", text)
+        self.assertIn("Не найдено · 2", text)
+        self.assertNotIn("NightOwl", "".join(r[0] for r in self.store.db.execute(
+            "SELECT label FROM comparison_events")))
+
+    def test_updated_post_and_old_checkpoint_do_not_leave_stale_event_data(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        from newsbot import comparison
+        self.send(self.add("Codex usage limits reset"))
+        self.assertIn("Вероятно доставлено · 1", self.poll("Codex обновил лимиты – сброс уже идёт"))
+        self.assertIn("Вероятно доставлено · 0", self.poll("Слух – Codex сбросит лимиты"))
+        with patch.object(comparison, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(timezone.utc) + timedelta(days=8)
+            comparison.prune(self.store)
+        self.assertFalse(self.store.db.execute("SELECT * FROM comparison_events").fetchall())

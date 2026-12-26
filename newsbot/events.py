@@ -40,6 +40,11 @@ _PAIR = re.compile(r"\s*(?:(?:, )?(?:and|и|&)|,)\s+(.+)$", re.I)
 _VARIANT = re.compile(r"(gpt[ -]?\d+(?:\.\d+)*)[ -](mini|nano|astra|sol)", re.I)
 
 
+def model_keys(title):
+    """Only explicit model names and versions, without surrounding prose."""
+    return {_model_key(match.group()) for match in _MODEL.finditer(normalized_title(title))}
+
+
 def _bundle_names(model, after):
     """Parse explicit lists and known shorthand pairs. Never treat arbitrary prose as a model."""
     editions = re.split(r":|\.\s|\s+-\s|,\s+(?:calling|priced|debuts?)\b|\s+\(|\s+(?:for|with|для)\b|\s+at\b(?=.*\bpric)",

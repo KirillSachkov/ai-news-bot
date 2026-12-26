@@ -132,6 +132,10 @@ CREATE INDEX IF NOT EXISTS idx_ideas_date ON ideas(published);
 CREATE TABLE IF NOT EXISTS comparison_checkpoint (
     channel TEXT PRIMARY KEY, post INTEGER NOT NULL, stamp TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS comparison_events (
+    channel TEXT NOT NULL, post INTEGER NOT NULL, stamp TEXT NOT NULL, label TEXT NOT NULL,
+    PRIMARY KEY(channel,post)
+);
 CREATE TABLE IF NOT EXISTS comparison_topics (
     channel TEXT NOT NULL, post INTEGER NOT NULL, stamp TEXT NOT NULL, kind TEXT NOT NULL,
     topic TEXT NOT NULL, PRIMARY KEY(channel,post,topic)

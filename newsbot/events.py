@@ -86,7 +86,7 @@ def identity(item):
         if not change["reset"]:
             return "access:" + title.casefold().rstrip(".!")
         if general_reset(change):
-            prefix = "reset:again:" if change["again"] else "reset:"
+            prefix = "reset:again:" if repeated_reset(change, item) else "reset:"
             return prefix + (change["before"] or change["after"]).casefold()
         return "reset:" + title.casefold().rstrip(".!")
     model = _MODEL.search(title)
@@ -231,6 +231,19 @@ _QUOTA_DOUBT = re.compile(r"\b(?:опроверг\w*|фейк\w*|ошибочн\
                           r"yesterday|last week|вчера|на прошлой неделе)\b", re.I)
 
 
+_RECENT_TIME = re.compile(
+    r"^(?:(?:только что|сегодня|сейчас)|(?:полчаса|час|[1-9]\d? минут[уы]?|[1-9] час(?:а|ов)?) назад|"
+    r"(?:an? hour|[1-9]\d? minutes?|[1-9] hours?) ago)[, ]+", re.I)
+_REPEAT_RESET = re.compile(
+    r"\b(?:снова|повторно|во второй раз) (?:сбросил\w*|обнулил\w*|восстановил\w*) лимиты|"
+    r"\b(?:это|состоялся|произош[её]л) (?:уже )?(?:второй|повторный) сброс\b|"
+    r"\b(?:limits (?:were |have been )?reset again|(?:this is|completed) (?:the |a )?second reset)\b", re.I)
+
+
+def repeated_reset(change, item):
+    return bool(change["again"] or _REPEAT_RESET.search(item.get("summary") or ""))
+
+
 def quota_change(item):
     """Prioritize a reported provider action, excluding plans and personal quota timers."""
     if item.get("source_group") not in {"ru", "media", "ai_lab"}:
@@ -239,7 +252,7 @@ def quota_change(item):
     match = _QUOTA_ACTION.fullmatch(title)
     if not match or uncertain_event(item):
         return None
-    text = title + " " + (item.get("summary") or "")
+    text = title + " " + _RECENT_TIME.sub("", item.get("summary") or "")
     if parody(text) or _CAUTION.search(text) or _QUOTA_DOUBT.search(text):
         return None
     maker = match["maker"]
@@ -271,13 +284,13 @@ def reset_notice(item, source):
     maker, product = reset["maker"], reset["before"] or reset["after"]
     # A teaser can end with a link back to the same article. Neither a repeated
     # headline nor an isolated verb confirms the scope of a reset.
-    description = normalized_title(item.get("summary")).casefold()
+    description = _RECENT_TIME.sub("", normalized_title(item.get("summary"))).casefold()
     title = normalized_title(item.get("title")).casefold()
     if description.endswith(title):
         description = re.sub(r" подробнее на [\w .-]+ ?:$", "", description[:-len(title)].strip())
     if not re.fullmatch(
             r"пользователи (?:получат|получили) дополнительный объ[её]м работы(?: с ии-агентом)?|"
-            rf"(?:всем )?пользователям (?:уже )?(?:сбросили|обнулили) лимиты(?: (?:в )?{re.escape(product.casefold())})?|"
+            rf"(?:всем )?пользователям (?:(?:уже|снова|повторно) )?(?:сбросили|обнулили) лимиты(?: (?:в )?{re.escape(product.casefold())})?|"
             r"(?:all )?(?:users|subscribers) (?:get|received) a fresh quota(?: for the holidays)?|"
             r"(?:usage )?limits (?:were|have been) reset for (?:every account|everyone|all users)",
             description.rstrip(".!")):
@@ -287,7 +300,7 @@ def reset_notice(item, source):
     if detail.startswith(" и "):
         when = detail.partition("сброс ")[2]
         text += f" Ещё один сброс ожидается {when}."
-    again = "снова " if reset["again"] else ""
+    again = "снова " if repeated_reset(reset, item) else ""
     event = f"{maker} resets {product} usage limits" + (" again" if again else "")
     return dict(score=8, verdict="send", rubric="industry", event=event,
                 title_ru=f"В {product} {again}сбросили лимиты", summary_ru=text)

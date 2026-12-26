@@ -132,6 +132,13 @@ class AccessNews(StoreCase):
                 pipeline.rerank_pending(self.store, self.sources, CFG, editor)
                 self.assertFalse(self.select(llm=editor, cfg=CFG, automatic=True))
 
+    def test_recent_time_marker_in_the_summary_still_supports_a_reset(self):
+        nid = self.collect("OpenAI сбросила лимиты Codex",
+                           "Полчаса назад пользователям сбросили лимиты Codex.")
+        editor = BorderlineEditor()
+        pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertEqual(self.chosen_nids(llm=editor, cfg=CFG, ordinary=False, automatic=True), [nid])
+
     def test_explicit_everyone_scope_survives_a_borderline_skip(self):
         self.collect("OpenAI сбросила лимиты Codex для всех пользователей",
                      "Всем пользователям уже сбросили лимиты Codex.")
@@ -149,6 +156,19 @@ class AccessNews(StoreCase):
         for _ in range(2):
             pipeline.rerank_pending(self.store, self.sources, CFG, editor)
         self.assertEqual(len(self.select(llm=editor, cfg=CFG, digest=True)), 1)
+
+    def test_second_reset_in_body_reaches_semantic_check_even_with_a_similar_headline(self):
+        self.send(self.add(self.title, source="the_geek", group="ru", summary=self.summary))
+        nid = self.collect("OpenAI обнулила лимиты Codex для всех пользователей",
+                           "Это второй сброс за выходные. Пользователям снова обнулили лимиты Codex.")
+        editor = BorderlineEditor()
+        approved = judged(8, "openai resets codex usage limits again",
+                          title_ru="OpenAI снова сбросила лимиты Codex",
+                          summary_ru="За выходные это уже второй сброс.")
+        with patch.object(editor, "judge", return_value=approved):
+            pipeline.rerank_pending(self.store, self.sources, CFG, editor)
+        self.assertEqual(editor.calls, 1)
+        self.assertEqual(self.chosen_nids(llm=editor, cfg=CFG, automatic=True), [nid])
 
     def test_explicit_second_reset_is_checked_separately_from_the_first(self):
         self.send(self.add("OpenAI сбросила лимиты Codex"))

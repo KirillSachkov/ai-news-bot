@@ -1054,15 +1054,18 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
     turn = int(store.kv_get("editor_shortlist_turn", "0")) % len(lanes)
     ordered = []
 
-    def feature_fallback(row):
+    def feature_fallback(row, decision=None):
         if cfg.get("official_fallback") and priority_report(row, cfg, user_rules):
             notice = headlines.feature_notice(row)
+            if not notice and (decision is None or float(decision.get("score") or 0) >= float(cfg.get("reject_below", 5))):
+                notice = headlines.reset_notice(row, index.get(row["source"], {}))
             if notice:
                 return dict(notice, profile_tag=getattr(llm, "profile_tag", None))
         return None
 
     def priority_evidence(row):
-        return (row["source"] == "openai_announcements", bool((row.get("extra") or {}).get("feature_article")))
+        return (row["source"] == "openai_announcements", bool((row.get("extra") or {}).get("feature_article")),
+                bool(headlines.quota_change(row)))
 
     for row in sorted(eligible, key=priority_evidence, reverse=True):
         if (not (row.get("extra") or {}).get("announcement")
@@ -1130,7 +1133,7 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
                         if verdict and (verdict.get("verdict") == "skip"
                                         or float(verdict.get("score") or 0) < float(cfg.get("min_score", 7))
                                         or not render.article_copy(row, verdict)):
-                            verdict = feature_fallback(row) or verdict
+                            verdict = feature_fallback(row, verdict) or verdict
                         if (verdict and verdict.get("verdict") == "skip"
                                 and index.get(row["source"], {}).get("author_article")):
                             verdict = measured_lead(row, verdict)

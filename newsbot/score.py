@@ -410,11 +410,13 @@ def specialized_launch(item):
             and bool(re.search(r"\b(?:images?|video|audio|animation|code|coding|multimodal)\b", title, re.I)))
 
 
+_PRERELEASE = re.compile(r"\b(?:alpha|nightly|canary|rc)\d*\b|\bv?\d+\.\d+\.\d+$", re.I)
+
+
 def practical_idea(item):
     """Default archive filter only. The full archive remains available."""
     title = item["title"]
-    if re.search(r"\b(?:alpha|nightly|canary|rc)\d*\b|\bv?\d+\.\d+\.\d+$|"
-                 r"\bhiring\b|ваканси", title, re.I):
+    if _PRERELEASE.search(title) or re.search(r"\bhiring\b|ваканси", title, re.I):
         return False
     return story_pitch(item) or bool(re.search(
         r"\b(?:ai|llms?|mcp|agents?|agentic|gpt|gemini|claude|codex|cursor|ollama|rag|"
@@ -441,6 +443,7 @@ def promotion(item):
 
 _AI_SUBJECT = re.compile(
     r"\b(?:ai|artificial intelligence|llms?|gpt|gemini|claude|codex|chatgpt|openai|anthropic|"
+    r"opencode|agent skills?|skills\.sh|роботы|robots?|humanoids?|гуманоид\w*|"
     r"opus \d|sonnet \d|нейросет\w*|ии|искусственн\w* интеллект\w*|алис[ау] (?:ai|научил\w*))\b", re.I)
 
 
@@ -451,13 +454,24 @@ def ai_subject(item):
 # Require both context and action. This signal is only for assessment, never
 # confirmation or urgency. Keep it independent of the regular news score.
 _CASES = (
+    (r"opencode|codex|claude code|cursor", r"programming language|язык программирования|desktop client|десктопн\w* клиент"),
+    (r"constitution|system prompt|конституци|системн\w* промпт",
+     r"updat|revis|rewrit|chang|обновил|изменил|переписал"),
+    (r"creator|maintainer|создател|разработчик.{0,30}(?:рассказал|показал)", r"how .{0,30}uses?|workflow|tips|при[её]м|как .{0,30}работа"),
+    (r"streamer|artist|filmmaker|стример|художник|режисс[её]р", r"clon|recreat|built|скопировал|воссоздал|снял"),
+    (r"\bskills?\b|plugins?|скилл|плагин", r"malicious|malware|steal|вредонос|крадут|похища"),
+    (r"open[ -]sourc|released?.{0,24}kit|открыл\w* код|выложил\w* на github",
+     r"esp32|raspberry pi|hardware|robot|робот|микроконтроллер"),
+    (r"\brobots?\b|humanoid|\bробот[а-я]*\b|гуманоид", r"\blearns?\b|learned|demonstrat|научил|показал|обучил"),
+    (r"usage limits?|rate limits?|quotas?|лимит|квот",
+     r"doubl|increas|reduc|rais(?:ed|es)|restored|удвоил|поднял|увеличил|снизил|восстановил"),
     (r"student|teenager|high school|schoolboy|schoolgirl|1[0-9]-year-old|школьни|подрост|студент",
      r"built|created|developed|launched|проект|создал|сделал|разработал"),
     (r"engineer|developer|programmer|инженер|разработчик|программист",
      r"franchise|quit|left .{0,30} to|career change|сменил|уволил|уш[её]л|занял"),
     (r"(?:safety|research|безопасност|исследован)", r"staff shortage|can.t hire|talent shortage|дефицит|нехватк"),
     (r"\bdemos?\b|experimen|simulat|инсцениров|демонстрац|эксперимент",
-     r"test|compared|tested|built|провер|сравн|испытал|показал"),
+     r"\btest|compared|built|провер|сравн|испытал|показал"),
     (r"contest|compete|конкурс", r"gallery|winning entries|галере|работы участник"),
     (r"browser|браузер", r"control|automat|agent|управл|агент|выполня"),
     (r"tokens?|токен|effort|max out", r"cost|usage|compar|vs\b|consum|расход|сравн|стоимост"),
@@ -468,7 +482,8 @@ _CASE_PATTERNS = [(re.compile(subject, re.I), re.compile(action, re.I)) for subj
 
 
 def story_pitch(item):
-    if not ai_subject(item) or uncertain_event(item) or parody(item["title"]) or promotion(item):
+    if (_PRERELEASE.search(item["title"]) or not ai_subject(item) or uncertain_event(item)
+            or parody(item["title"]) or promotion(item)):
         return False
     text = item["title"] + " " + (item.get("summary") or "")[:750]
     return any(subject.search(text) and action.search(text) for subject, action in _CASE_PATTERNS)

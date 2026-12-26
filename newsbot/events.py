@@ -81,6 +81,8 @@ def normalized_title(title):
 def identity(item):
     """Typed keys never participate in loose entity or word-set matching."""
     title = normalized_title(item.get("title"))
+    if quota_change(item):
+        return "access:" + title.casefold().rstrip(".!")
     model = _MODEL.search(title)
     access = _ACCESS.search(title)
     if not (model or access or re.search(r"\b(outage|incident|disruption|degraded|resolved|сбой)\b", title, re.I)):
@@ -200,9 +202,76 @@ _FEATURE = re.compile(
     r"добавил[аи]?|получил[аи]?|научил\w*|теперь|появил\w*|запустил[аи]?)\b", re.I)
 
 
+_QUOTA_PRODUCT = r"(?:Codex|ChatGPT|Claude(?: Code)?|Gemini)"
+_QUOTA_ACTION = re.compile(
+    r"(?P<maker>OpenAI|Anthropic|Google) (?:(?P<reset>сбросил[аи]?|обнулил[аи]?|восстановил[аи]?|"
+    r"has reset|resets?|restored)|удвоил[аи]?|увеличил[аи]?|урезал[аи]?|снизил[аи]?|"
+    r"double[sd]|raise[sd]|increase[sd]|reduce[sd]|cuts?) "
+    rf"(?:(?:лимиты (?:в |для )?|(?:usage |rate )?limits for )(?P<after>{_QUOTA_PRODUCT})|"
+    rf"(?P<before>{_QUOTA_PRODUCT}) (?:usage limits|rate limits|limits|usage(?= for )))"
+    r"(?P<detail>.*)", re.I)
+_OWNERS = {"codex": "openai", "chatgpt": "openai", "claude": "anthropic",
+           "claude code": "anthropic", "gemini": "google"}
+_QUOTA_DOUBT = re.compile(r"\b(?:опроверг\w*|фейк\w*|ошибочн\w*|отменил\w*|якобы|"
+                          r"denied|false|hoax|fake|incorrect|retract\w*|yesterday|last week|вчера|на прошлой неделе)\b", re.I)
+
+
+def quota_change(item):
+    """Prioritize a reported provider action, excluding plans and personal quota timers."""
+    if item.get("source_group") not in {"ru", "media", "ai_lab"}:
+        return None
+    title = normalized_title(item.get("title")).rstrip(".!")
+    match = _QUOTA_ACTION.fullmatch(title)
+    if not match or uncertain_event(item):
+        return None
+    text = title + " " + (item.get("summary") or "")
+    if parody(text) or _CAUTION.search(text) or _QUOTA_DOUBT.search(text):
+        return None
+    maker = match["maker"]
+    product = match["before"] or match["after"]
+    if _OWNERS.get(product.lower()) != maker.lower():
+        return None
+    detail = match["detail"]
+    if not detail or re.match(r" (?:for|until|on|на|для|до)\b", detail, re.I) or re.fullmatch(
+            r" и (?:пообещал[аи]?|планирует) повторить сброс (?:в выходные|завтра|на праздниках)", detail, re.I):
+        return match
+    return None
+
+
+def reset_notice(item, source):
+    """Only unqualified resets with supporting feed text can supply a template."""
+    from urllib.parse import urlsplit
+    reset = quota_change(item)
+    if (not reset or not reset["reset"] or (reset["detail"] and not reset["detail"].startswith(" и "))
+            or source.get("type") != "rss" or not item.get("published")):
+        return None
+    description = normalized_title(item.get("summary")).casefold()
+    description = description.replace(normalized_title(item.get("title")).casefold(), "")
+    if not re.search(r"сбросили|обнулили|дополнительн\w* объ[её]м|limits (?:were|have been) reset|fresh quota",
+                     description):
+        return None
+    try:
+        feed = urlsplit(source.get("url") or "")
+        link = urlsplit(item.get("url") or "")
+    except ValueError:
+        return None
+    if (link.scheme != "https" or not link.hostname or link.netloc != link.hostname
+            or link.hostname.removeprefix("www.") != (feed.hostname or "").removeprefix("www.")):
+        return None
+    maker, product = reset["maker"], reset["before"] or reset["after"]
+    text = f"По сообщению {link.hostname}, компания {maker} восстановила доступный объём работы в {product}."
+    if reset["detail"]:
+        when = reset["detail"].lower().partition("сброс ")[2]
+        text += f" Ещё один сброс ожидается {when}."
+    return dict(score=8, verdict="send", rubric="industry", event=f"{maker} resets {product} usage limits",
+                title_ru=f"В {product} сбросили лимиты", summary_ru=text)
+
+
 def feature_report(item):
     """Protect product changes for assessment, never certify a user-submitted title."""
     title = normalized_title(item.get("title"))
+    if quota_change(item):
+        return True
     rollout = re.search(r"\b(?:launches|unveils) .+? (?:in|for|to) ", title, re.I)
     return bool(_PRODUCT.search(title) and (_FEATURE.search(title) or rollout)
                 and not (_FOLLOWUP.search(title) or _CAUTION.search(title)

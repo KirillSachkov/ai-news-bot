@@ -81,6 +81,14 @@ def normalized_title(title):
 def identity(item):
     """Typed keys never participate in loose entity or word-set matching."""
     title = normalized_title(item.get("title"))
+    change = quota_change(item)
+    if change:
+        if not change["reset"]:
+            return "access:" + title.casefold().rstrip(".!")
+        prefix = "reset:again:" if repeated_reset(change, item) else "reset:"
+        if general_reset(change):
+            return prefix + (change["before"] or change["after"]).casefold()
+        return prefix + title.casefold().rstrip(".!")
     model = _MODEL.search(title)
     access = _ACCESS.search(title)
     if not (model or access or re.search(r"\b(outage|incident|disruption|degraded|resolved|сбой)\b", title, re.I)):
@@ -124,11 +132,9 @@ def identity(item):
     return "related:" + title.casefold()
 
 
-def official_copy(item, source):
-    """Only direct, dated publisher announcements can supply a free card."""
+def publisher_link(item, source):
+    """Match the article to its feed, including the optional www prefix."""
     from urllib.parse import urlsplit
-    if not (source.get("official") and source.get("type") in ("rss", "listing") and item.get("published")):
-        return None
     try:
         feed = urlsplit(source.get("url") or "")
         link = urlsplit(item.get("url") or "")
@@ -136,6 +142,16 @@ def official_copy(item, source):
         return None
     if (link.scheme != "https" or not link.hostname or link.username
             or link.hostname.removeprefix("www.") != (feed.hostname or "").removeprefix("www.")):
+        return None
+    return link
+
+
+def official_copy(item, source):
+    """Only direct, dated publisher announcements can supply a free card."""
+    if not (source.get("official") and source.get("type") in ("rss", "listing") and item.get("published")):
+        return None
+    link = publisher_link(item, source)
+    if not link:
         return None
     title = normalized_title(item.get("title"))
     if len(title) > 180 or len(title.split()) > 25 or re.search(r"https?://|[<>]|\.\.\.|…", title):
@@ -200,9 +216,142 @@ _FEATURE = re.compile(
     r"добавил[аи]?|получил[аи]?|научил\w*|теперь|появил\w*|запустил[аи]?)\b", re.I)
 
 
+_QUOTA_PRODUCT = r"(?:Codex|ChatGPT|Claude(?: Code)?|Gemini)"
+_QUOTA_ACTION = re.compile(
+    r"(?P<maker>OpenAI|Anthropic|Google) (?:(?P<again>снова |повторно |again )?(?P<reset>сбросил[аи]?|обнулил[аи]?|восстановил[аи]?|"
+    r"has reset|resets?|restored)|(?P<double>удвоил[аи]?|double[sd])|увеличил[аи]?|урезал[аи]?|снизил[аи]?|"
+    r"raise[sd]|increase[sd]|reduce[sd]|cuts?) "
+    rf"(?:(?:лимиты (?:в |для )?|(?:usage |rate )?limits for )(?P<after>{_QUOTA_PRODUCT})|"
+    rf"(?P<before>{_QUOTA_PRODUCT}) (?:usage limits|rate limits|limits|usage(?= for )))"
+    r"(?P<detail>.*)", re.I)
+_OWNERS = {"codex": "openai", "chatgpt": "openai", "claude": "anthropic",
+           "claude code": "anthropic", "gemini": "google"}
+_QUOTA_DOUBT = re.compile(r"\b(?:опроверг\w*|фейк\w*|ошибочн\w*|отменил\w*|якобы|"
+                          r"неподтвержд\w*|назад|вспомина\w*|ранее|denied|false|hoax|fake|incorrect|retract\w*|"
+                          r"yesterday|last week|вчера|на прошлой неделе)\b", re.I)
+
+
+_RELATIVE_TIME = (
+    r"(?:только что|сегодня|сейчас|(?P<half>полчаса назад)|(?P<hour>час назад|an? hour ago)|"
+    r"(?P<count>[1-9]\d?) (?:(?P<minutes>минут[уы]? назад|minutes? ago)|час(?:а|ов)? назад|hours? ago))")
+_RECENT_TIME = re.compile("^" + _RELATIVE_TIME + "[, ]+", re.I)
+_TIME_SUFFIX = re.compile("[, ]+" + _RELATIVE_TIME + "$", re.I)
+
+
+def reset_statement(description, product):
+    return re.fullmatch(
+            r"пользователи (?:получат|получили) дополнительный объ[её]м работы(?: с ии-агентом)?|"
+            rf"(?:всем )?пользователям (?:(?:уже|снова|повторно) )?(?:сбросили|обнулили) лимиты(?: (?:в )?{re.escape(product.casefold())})?|"
+            r"(?:all )?(?:users|subscribers) (?:get|received) a fresh quota(?: for the holidays)?|"
+            r"(?:usage )?limits (?:were|have been) reset for (?:every account|everyone|all users)",
+            description.rstrip(".!")) is not None
+
+
+def quota_delay_hours(item):
+    """Apply a relative time only when it introduces the reset itself."""
+    if not item.get("summary"):
+        return 0
+    change = quota_change(item)
+    if not change or not change["reset"]:
+        return 0
+    product = change["before"] or change["after"]
+    # A preceding story about running out of quota may have its own date.
+    # Leave ambiguous reports to the editor instead of expiring them unseen.
+    description = normalized_title(item["summary"]).casefold()
+    first = re.split(r"[.!?]", description, maxsplit=1)[0].strip()
+    when = _RECENT_TIME.match(first) or _TIME_SUFFIX.search(first)
+    if not when:
+        return 0
+    first = (first[:when.start()] + first[when.end():]).strip()
+    if not reset_statement(first, product) and first != normalized_title(item["title"]).casefold().rstrip(".!"):
+        return 0
+    if when["count"]:
+        return int(when["count"]) / (60 if when["minutes"] else 1)
+    if when["half"]:
+        return 0.5
+    return 1 if when["hour"] else 0
+
+
+_REPEAT_RESET = re.compile(
+    r"\b(?:снова|повторно|во второй раз) (?:сбросил\w*|обнулил\w*|восстановил\w*) лимиты|"
+    r"(?:^|\b(?:это|состоялся|произош[её]л) )(?:уже )?(?:второй|повторный) сброс\b|"
+    r"\b(?:limits (?:were |have been )?reset again|(?:this is|completed) (?:the |a )?second reset)\b", re.I)
+
+
+def repeated_reset(change, item):
+    return bool(change["again"] or _REPEAT_RESET.search(item.get("summary") or ""))
+
+
+def quota_change(item):
+    """Prioritize a reported provider action, excluding plans and personal quota timers."""
+    if item.get("source_group") not in {"ru", "media", "ai_lab"}:
+        return None
+    title = normalized_title(item.get("title")).rstrip(".!")
+    match = _QUOTA_ACTION.fullmatch(title)
+    if not match or uncertain_event(item):
+        return None
+    summary = normalized_title(item.get("summary")).rstrip(".!")
+    text = title + " " + _TIME_SUFFIX.sub("", _RECENT_TIME.sub("", summary))
+    if parody(text) or _CAUTION.search(text) or _QUOTA_DOUBT.search(text):
+        return None
+    maker = match["maker"]
+    product = match["before"] or match["after"]
+    if _OWNERS.get(product.lower()) != maker.lower():
+        return None
+    detail = match["detail"]
+    if not detail or re.match(r" (?:for|until|on|на|для|до)\b", detail, re.I) or re.fullmatch(
+            r" и (?:пообещал[аи]?|планирует) повторить сброс (?:в выходные|завтра|на праздниках)", detail, re.I):
+        return match
+    return None
+
+
+def doubled_allowance(item):
+    """Distinguish a provider doubling access from reported consumption."""
+    change = quota_change(item)
+    return bool(change and change["double"])
+
+
+def general_reset(change):
+    detail = change["detail"].casefold()
+    return detail in ("", " для всех", " для всех пользователей", " for everyone",
+                      " for all", " for all users", " for all subscribers") or detail.startswith(" и ")
+
+
+def reset_notice(item, source):
+    """Accept only a complete statement about users in the publisher's own feed."""
+    reset = quota_change(item)
+    if (not reset or not reset["reset"] or not general_reset(reset)
+            or source.get("type") != "rss" or not item.get("published")):
+        return None
+    link = publisher_link(item, source)
+    if not link or link.netloc != link.hostname:
+        return None
+    maker, product = reset["maker"], reset["before"] or reset["after"]
+    # A teaser can end with a link back to the same article. Neither a repeated
+    # headline nor an isolated verb confirms the scope of a reset.
+    description = _RECENT_TIME.sub("", normalized_title(item.get("summary"))).casefold()
+    title = normalized_title(item.get("title")).casefold()
+    if description.endswith(title):
+        description = re.sub(r" подробнее на [\w .-]+ ?:$", "", description[:-len(title)].strip())
+    description = _TIME_SUFFIX.sub("", description.rstrip(".!"))
+    if not reset_statement(description, product):
+        return None
+    text = f"По сообщению {link.hostname}, компания {maker} восстановила доступный объём работы в {product}."
+    detail = reset["detail"].casefold()
+    if detail.startswith(" и "):
+        when = detail.partition("сброс ")[2]
+        text += f" Ещё один сброс ожидается {when}."
+    again = "снова " if repeated_reset(reset, item) else ""
+    event = f"{maker} resets {product} usage limits" + (" again" if again else "")
+    return dict(score=8, verdict="send", rubric="industry", event=event,
+                title_ru=f"В {product} {again}сбросили лимиты", summary_ru=text)
+
+
 def feature_report(item):
     """Protect product changes for assessment, never certify a user-submitted title."""
     title = normalized_title(item.get("title"))
+    if quota_change(item):
+        return True
     rollout = re.search(r"\b(?:launches|unveils) .+? (?:in|for|to) ", title, re.I)
     return bool(_PRODUCT.search(title) and (_FEATURE.search(title) or rollout)
                 and not (_FOLLOWUP.search(title) or _CAUTION.search(title)

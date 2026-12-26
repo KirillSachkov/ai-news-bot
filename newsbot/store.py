@@ -914,7 +914,7 @@ class Store:
         # Title plus the opening of the summary: a full abstract adds dozens
         # of generic technical words that drown the identifying names.
         from .events import identity, subject
-        event = identity({"title": title, "summary": summary})
+        event = identity({"title": title, "summary": summary, "source_group": group})
         entities = entity_tokens(title, (summary or "")[:300])
         signature = " ".join(sorted(
             w for w in re.findall(r"[a-zа-яё0-9]{3,}", (title or "").lower())))

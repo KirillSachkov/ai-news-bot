@@ -66,6 +66,10 @@ def undo(store):
 
 def priority(entries, item):
     text = " ".join(str(item.get(k) or "") for k in ("title", "summary")).lower()
+    if entries:
+        from .events import quota_change
+        if quota_change(item):
+            text += " usage limit"
     return next((r["mode"] for r in reversed(entries) if r["mode"] != "editor"
                  and any(term in text for term in r["terms"])), None)
 

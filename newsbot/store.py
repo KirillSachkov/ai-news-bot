@@ -198,6 +198,14 @@ def decode_extra(row):
     return row
 
 
+def queue_extra(item):
+    from .score import story_pitch
+    extra = dict(item.get("extra") or {})
+    if story_pitch(item):
+        extra["story_pitch"] = True
+    return json.dumps(extra, ensure_ascii=False)
+
+
 def outlet_name(source):
     if source == "github_facebookresearch":
         return "meta_engineering"
@@ -377,7 +385,7 @@ class Store:
                         item["title"], item.get("url"),
                         canonical_url(item.get("url")),
                         item.get("summary"), item.get("published"), utc_now(),
-                        json.dumps(item.get("extra") or {}, ensure_ascii=False),
+                        queue_extra(item),
                     ),
                 )
                 self.db.commit()
@@ -503,6 +511,9 @@ class Store:
             sql = ("SELECT * FROM items WHERE status='pending' "
                    "AND (json_extract(extra, '$.announcement') IS NOT NULL OR json_extract(extra, '$.author_article')=1 "
                    "OR json_extract(extra, '$.feature_report')=1) "
+                   "ORDER BY discovered DESC, nid DESC LIMIT ?")
+        elif order == "pitches":
+            sql = ("SELECT * FROM items WHERE status='pending' AND json_extract(extra, '$.story_pitch')=1 "
                    "ORDER BY discovered DESC, nid DESC LIMIT ?")
         elif order == "fresh":
             sql = ("SELECT * FROM items WHERE status='pending' "
@@ -1074,7 +1085,7 @@ class Store:
                 UPDATE OR IGNORE items SET uid=?,url=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
                                            status='pending',score=0,ready_at=NULL
                 WHERE nid=? AND """ + eligible, (item["uid"], item["url"], item["source"], item.get("source_group"), item["title"],
-                  item.get("summary") or "", item["published"], json.dumps(item.get("extra") or {}), nid, *params))
+                  item.get("summary") or "", item["published"], queue_extra(item), nid, *params))
             if updated.rowcount:
                 # A previously judged headline has different evidence; its
                 # verdict and repeat checks must not mask the publisher's copy.

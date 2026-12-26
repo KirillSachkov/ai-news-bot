@@ -62,3 +62,99 @@ class DistinctStories(StoreCase):
         second = self.add('Claude Code creator says "we are entering the software singularity" where software becomes faster to '
                           'build than to plan, signaling a general singularity (Boris Cherny)', summary="An account from the latest public speech about product development charts and revenue growth.")
         self.assertEqual(self.store.story_stats(self.store.item(second)["story_id"])["sent_nid"], story)
+
+
+class StoryIdeas(StoreCase):
+    def test_post_potential_can_earn_a_quiet_idea_but_never_an_extra_news_alert(self):
+        import json
+        from unittest.mock import patch
+        from newsbot.llm import DeepSeek
+        from newsbot import render, reader
+        editor = DeepSeek(api_key="test", profile="x")
+        editor._resolved = "fake"
+        nid = self.add("A high school student built an AI stock assistant",
+                       summary="The student checks each report against the original filing.")
+        reply = dict(score=5, post_score=9, rubric="story", verdict="send",
+                     title_ru="Школьник собрал биржевого помощника",
+                     summary_ru="Автор сверил выводы ИИ с отчётами компаний.")
+        with patch.object(editor, "_chat", return_value=(json.dumps(reply), 1, 1)):
+            verdict = editor.judge(self.store.item(nid))
+        pipeline.set_verdict(self.store, nid, verdict)
+        self.assertEqual(verdict["rubric"], "story")
+        self.assertIn("post_score", editor.system_prompt())
+        self.assertFalse(self.select(cfg=CFG, llm=editor))
+        self.assertFalse(self.select(cfg=dict(CFG, ideas_per_day=0), automatic=True, llm=editor))
+        (_, urgent, row), = self.select(cfg=CFG, llm=editor, ordinary=False, automatic=True)
+        self.assertFalse(urgent)
+        self.assertTrue(row["_idea"])
+        card = render.item_card(row, verdict)
+        self.assertIn("Интересные истории", card)
+        self.assertIn("9/10", card)
+        self.assertNotIn("9/10", render.item_card(row, verdict, draft=True))
+        self.assertIn("Интересные истории", reader.page(self.store, [], CFG, "feed")[0])
+
+    def test_promos_do_not_gain_an_idea_or_news_slot_even_with_bad_editor_output(self):
+        for title in ("Sponsored: student built AI chatbot", "Compete for $8.5k in OpenAI credits",
+                      "Вакансия разработчика ИИ", "Скидка на ИИ-курс для школьников"):
+            self.add(title, verdict=judged(8, post_score=10, rubric="story"))
+        self.assertFalse(self.select(cfg=CFG, automatic=True))
+        self.assertFalse(self.select(cfg=CFG, digest=True))
+
+    def test_work_and_life_examples_reach_editor_amid_backlog(self):
+        from test_editorial import FakeJudge
+        for title, summary in (
+                ("A student built an AI assistant for investors", ""),
+                ("Why a former Amazon engineer bought a window cleaning franchise", "AI took over his favorite work."),
+                ("Нейросети проверили на инсценировке ограбления", ""),
+                ("OpenAI contest for 3D projects", "Gallery of working demos by contestants."),
+                ("Яндекс добавил в Браузер ИИ-агента", ""),
+                ("Don’t max out Opus 5.6", "We compared high vs max effort and measured cost."),
+                ("Hottest AI safety job pays up to $688,000, field still can't hire fast enough", "")):
+            with self.subTest(title=title):
+                nid = self.add(title, summary=summary)
+                rival = self.add("OpenAI Claude Gemini AI agent benchmark for developers")
+                self.store.kv_set("editor_shortlist_turn", 0)
+                editor = FakeJudge()
+                pipeline.rerank_pending(self.store, [], dict(CFG, pending_scan_limit=1,
+                                        llm_fast_max_per_cycle=1), editor, fast=True)
+                self.assertEqual(list(editor.judged), [title])
+                for i in (nid, rival):
+                    self.store.mark(i, "rejected")
+
+    def test_browser_task_beats_podcast_platform_dispute_but_not_urgent_report(self):
+        from test_editorial import FakeJudge
+        from test_model_schedule import REPORT
+        browser = "Яндекс добавил в Браузер ИИ-агента"
+        self.add(browser)
+        self.add("AI podcast platform accuses Anthropic of data scraping")
+        alert = self.add(REPORT)
+        cfg = dict(CFG, llm_fast_max_per_cycle=1)
+        editor = FakeJudge()
+        pipeline.rerank_pending(self.store, [], cfg, editor, fast=True)
+        self.assertEqual(list(editor.judged), [REPORT])
+        self.store.mark(alert, "rejected")
+        self.store.kv_set("editor_shortlist_turn", 0)
+        pipeline.rerank_pending(self.store, [], cfg, editor, fast=True)
+        self.assertEqual(list(editor.judged), [REPORT, browser])
+
+    def test_story_idea_waits_for_current_repeat_check_and_cannot_borrow_urgent_preference(self):
+        from newsbot import preferences
+        self.send(self.add("Unrelated previously sent news"))
+        nid = self.add("Подросток запустил проект с ИИ-агентом",
+                       verdict=judged(6, post_score=9, rubric="story", verdict="send"))
+        self.assertFalse(self.select(cfg=CFG, automatic=True))
+        pipeline.check_repeats(self.store, [], CFG, FakeEditor())
+        self.assertEqual(self.chosen_nids(cfg=CFG, automatic=True), [nid])
+        preferences.save(self.store, "Агенты сразу")
+        self.assertFalse(self.select(cfg=CFG, automatic=True, ordinary=False, digest=True))
+        self.assertFalse(self.select(cfg=dict(CFG, ideas_per_day=0), automatic=True))
+
+    def test_ordinary_reporting_on_jobs_prices_and_security_is_not_an_ad(self):
+        for title in ("State-sponsored attack disrupted an AI service",
+                      "У производителя серверов ввели конкурсное производство",
+                      "В России сократились вакансии для разработчиков",
+                      "Как изменится скидка на подписку после запуска новых моделей",
+                      "Security contest uncovers flaws in a browser"):
+            nid = self.add(title, verdict=judged(8, title_ru="Опубликованы результаты исследования"))
+            self.assertEqual(self.chosen_nids(cfg=CFG), [nid], title)
+            self.store.mark(nid, "rejected")

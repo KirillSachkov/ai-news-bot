@@ -357,6 +357,16 @@ def article_angles(item, verdict):
     return angles
 
 
+def editorial_label(verdict):
+    parts = []
+    if (verdict or {}).get("rubric") == "story":
+        parts.append("Интересные истории")
+    score = (verdict or {}).get("post_score")
+    if type(score) in (int, float) and 7 <= score <= 10:
+        parts.append("Для поста или видео %g/10" % score)
+    return " · ".join(parts)
+
+
 def item_card(item, verdict=None, breaking=False, draft=False):
     copy = article_copy(item, verdict)
     link = source_link(item.get("url"))
@@ -380,6 +390,8 @@ def item_card(item, verdict=None, breaking=False, draft=False):
             title = hook
         return "\n\n".join([esc(title), *map(esc, paragraphs), link])
     angles = [label + " · " + esc(text) for label, text, _ in article_angles(item, verdict)]
+    if editorial_label(verdict):
+        angles.append(editorial_label(verdict))
     return "\n\n".join(["<b>" + esc(title) + "</b>", *map(esc, paragraphs), *angles, "Источник · " + link])
 
 

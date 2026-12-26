@@ -351,8 +351,10 @@ def fresh_candidates(store, limit):
     rows = store.pending(limit=limit, order="fresh")
     if len(rows) == limit:
         ids = {row["nid"] for row in rows}
-        rows.extend(row for row in store.pending(limit=limit, order="announcements")
-                    if row["nid"] not in ids)
+        for order in ("announcements", "pitches"):
+            extra = [row for row in store.pending(limit=limit, order=order) if row["nid"] not in ids]
+            rows.extend(extra)
+            ids.update(row["nid"] for row in extra)
     return rows
 
 
@@ -365,7 +367,8 @@ def delivery_candidates(store, cfg):
                       if row["nid"] not in ranked_ids and
                       (scoring.model_schedule_report(row) or headlines.feature_report(row) or headlines.launch_report(row)
                        or (row.get("extra") or {}).get("announcement")
-                       or (row.get("extra") or {}).get("author_article")))
+                       or (row.get("extra") or {}).get("author_article")
+                       or (row.get("extra") or {}).get("story_pitch")))
     return ranked
 
 
@@ -402,6 +405,15 @@ def reopen_author_repeats(store, cfg, recent):
                 store.db.execute("UPDATE items SET status='pending' WHERE nid=?", (nid,))
 
 
+def post_candidate(row, verdict, cfg, mode):
+    """Only explicit approval may use an existing quiet idea slot."""
+    post_score = (verdict or {}).get("post_score")
+    return (cfg.get("ideas_per_day", 0) > 0 and mode not in ("less", "normal", "digest")
+            and type(post_score) in (float, int) and max(7, float(cfg.get("min_score", 7))) <= post_score <= 10
+            and verdict.get("verdict") == "send" and verdict.get("score", 0) >= 5
+            and scoring.practical_idea(row) and not digest_only(row, mode))
+
+
 def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
     """Ask the editor about repeats for the items that could go out next.
 
@@ -430,7 +442,7 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
     for row in delivery_candidates(store, cfg):
         if attempts.get(row["nid"], {}).get("failures", 0) >= max_failures:
             continue
-        if ((row.get("extra") or {}).get("price_change") or restricted(row, cfg)
+        if ((row.get("extra") or {}).get("price_change") or restricted(row, cfg) or scoring.promotion(row)
                 or row["source"] in references or too_old_to_send(row, cfg)):
             continue
         verdict = get_verdict(store, row["nid"])
@@ -440,7 +452,8 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
         if stats["sent_nid"]:
             continue
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
-        if value >= min_score and not matches_recent(row, verdict, recent):
+        if ((value >= min_score or post_candidate(row, verdict, cfg, priority(user_rules, row)))
+                and not matches_recent(row, verdict, recent)):
             row["_schedule_priority"] = verdict.get("verdict") == "send" and priority_report(row, cfg, user_rules)
             row["_confirmed"] = (confirmed(row, index.get(row["source"], {}), cfg)
                                  and priority(user_rules, row) not in ("less", "digest"))
@@ -921,6 +934,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
             # Collected before the source became a reference channel.
             store.mark(row["nid"], "signal")
             continue
+        if scoring.promotion(row):
+            store.mark(row["nid"], "rejected")
+            continue
         source_cfg = index.get(row["source"], {"weight": 1.0})
         value, reasons, keywords = scoring.score_item(row, source_cfg, weights, cfg=cfg)
         mode = priority(user_rules, row)
@@ -1007,6 +1023,12 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
             stories.add(story)
     lanes = [event_slots[:int(cfg.get("event_llm_slots", 2))],
              practical[:int(cfg.get("practical_llm_slots", 3))], general]
+    # A concrete case can compete with high keyword counts even in an
+    # ordinary media feed. Rotate one place inside the existing allowance.
+    pitches = [r for r in eligible if r["score"] >= floor - 2 and not yields(r)
+               and priority(user_rules, r) not in ("less", "digest") and scoring.story_pitch(r)]
+    if pitches and cfg.get("practical_llm_slots", 3):
+        lanes.insert(0, pitches[:1])
     turn = int(store.kv_get("editor_shortlist_turn", "0")) % len(lanes)
     ordered = []
 
@@ -1340,13 +1362,14 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
     from .preferences import rules, priority
     user_rules = rules(store)
     candidates = []
+    idea_slot = automatic and live and not digest and cfg.get("ideas_per_day") and store.delivery_slot_available("idea", cfg)
     for row in pending:
         if restricted(row, cfg) or row["source"] in references:
             # Collected before the source became a reference channel.
             if not dry:
                 store.mark(row["nid"], "signal")
             continue
-        if not render.source_link(row.get("url")):
+        if scoring.promotion(row) or not render.source_link(row.get("url")):
             if not dry:
                 store.mark(row["nid"], "rejected")
             continue
@@ -1414,7 +1437,12 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
         if template or publisher_digest or (announcement and not verdict and cfg.get("official_fallback")):
             value = max(value, min_score)
-        if value < min_score:
+        post = idea_slot and not unseen and post_candidate(row, verdict, cfg, mode)
+        # A low news score approved for post potential alone must never
+        # borrow an ordinary or urgent slot, even after preference bonuses.
+        post_only = (verdict and "post_score" in verdict and verdict.get("verdict") == "send"
+                     and base < min_score)
+        if (value < min_score or post_only) and not post:
             reasons["below_threshold"] += 1
             continue
         if not template and matches_recent(row, verdict, recent):
@@ -1441,6 +1469,13 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         only_digest = digest_only(row, mode) or publisher_digest
         if mode in ("less", "normal") or only_digest or age > 12 or render.original_only(verdict):
             breaking = False
+        if post_only or value < min_score:
+            breaking = False
+        if idea_slot:
+            practical = source_cfg.get("editorial_lane") == "practical" or (verdict or {}).get("rubric") == "tool"
+            row["_idea"] = bool(not breaking and (post or (
+                verdict and verdict.get("verdict") == "send" and mode not in ("less", "normal")
+                and practical and scoring.practical_idea(row))))
         if evening and (mode == "less" or breaking or (verdict and verdict.get("verdict") != "send")):
             continue
         if live and not digest and only_digest:
@@ -1455,14 +1490,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         store.record_ready(row for _, _, row, _ in candidates)
     candidates.sort(key=lambda entry: (entry[2]["_launch"], entry[2]["_confirmed"], entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
-    if (automatic and live and not digest and cfg.get("ideas_per_day")
-            and store.delivery_slot_available("idea", cfg)):
-        for _, breaking, row, verdict in candidates:
-            source = index.get(row["source"], {})
-            row["_idea"] = bool(not breaking and verdict and verdict.get("verdict") == "send"
-                                and priority(user_rules, row) not in ("less", "normal")
-                                and (source.get("editorial_lane") == "practical" or verdict.get("rubric") == "tool")
-                                and scoring.practical_idea(row))
+    if idea_slot:
         candidates.sort(key=lambda entry: entry[2]["_idea"], reverse=True)
     if live and not digest and breaking_budget and gap_breaking >= breaking_gap:
         candidates.sort(key=lambda entry: entry[1], reverse=True)

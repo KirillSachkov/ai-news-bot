@@ -1,6 +1,55 @@
 {
   "sources": [
     {
+      "name": "vals_ai",
+      "type": "rss",
+      "group": "analysis",
+      "weight": 1.4,
+      "url": "https://www.vals.ai/blog/rss.xml",
+      "limit": 12,
+      "editorial_lane": "practical"
+    },
+    {
+      "name": "one_useful_thing",
+      "type": "rss",
+      "group": "analysis",
+      "weight": 1.4,
+      "url": "https://www.oneusefulthing.org/feed",
+      "limit": 10,
+      "editorial_lane": "practical",
+      "author_article": true,
+      "freshness_hours": 48
+    },
+    {
+      "name": "business_insider",
+      "type": "rss",
+      "group": "media",
+      "weight": 1.1,
+      "url": "https://feeds.businessinsider.com/custom/all?limit=50",
+      "limit": 50,
+      "ai_only": true,
+      "editorial_lane": "practical"
+    },
+    {
+      "name": "rozetked",
+      "type": "rss",
+      "group": "ru",
+      "weight": 1.0,
+      "url": "https://rozetked.me/rss.xml",
+      "limit": 50,
+      "ai_only": true,
+      "editorial_lane": "practical"
+    },
+    {
+      "name": "the_geek",
+      "type": "rss",
+      "group": "ru",
+      "weight": 1.0,
+      "url": "https://the-geek.ru/feed",
+      "limit": 30,
+      "ai_only": true
+    },
+    {
       "name": "boris_cherny",
       "type": "rss",
       "group": "analysis",

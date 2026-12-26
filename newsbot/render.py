@@ -380,6 +380,8 @@ def item_card(item, verdict=None, breaking=False, draft=False):
         link += '\n<a href="https://developers.openai.com/api/docs/guides/latest-model">Гайд по актуальной модели GPT</a>'
     if (item.get("extra") or {}).get("author_article"):
         link += " · " + esc((item.get("published") or "")[:10])
+    if (item.get("extra") or {}).get("astra_gallery"):
+        link += '\n<a href="https://astra-games.ycombinator.com/">Галерея работ</a>'
     if draft:
         if (verdict or {}).get("review_only"):
             return ""

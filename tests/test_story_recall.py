@@ -158,3 +158,71 @@ class StoryIdeas(StoreCase):
             nid = self.add(title, verdict=judged(8, title_ru="Опубликованы результаты исследования"))
             self.assertEqual(self.chosen_nids(cfg=CFG), [nid], title)
             self.store.mark(nid, "rejected")
+
+
+class PublicFeeds(StoreCase):
+    def test_independent_public_feeds_keep_ai_cases_and_ignore_general_news(self):
+        from unittest.mock import patch
+        from newsbot import feeds, http
+        from test_editorial import iso
+        from test_source_expansion import SOURCES
+        for name, title, description in (
+                ("business_insider", "A former engineer bought a window cleaning franchise", "AI now takes bookings."),
+                ("rozetked", "Алиса AI научилась управлять браузером", "Агент открывает нужное окно."),
+                ("the_geek", "Codex получил сброс лимитов", "Пользователи сообщили о сбросе."),
+                ("vals_ai", "Don’t max out Opus 5.6", "We compared high vs max effort and measured cost."),
+                ("one_useful_thing", "An AI project at school", "A student built an app.")):
+            with self.subTest(name=name):
+                body = f"""<rss xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
+                    <item><title>{title}</title><link>https://publisher.example/{name}</link>
+                    <description>From a new article.</description><pubDate>{iso()}</pubDate>
+                    <content:encoded>{description}</content:encoded></item>
+                    <item><title>New phone colours</title><link>https://publisher.example/{name}/other</link>
+                    <pubDate>{iso()}</pubDate></item></channel></rss>"""
+                source = SOURCES[name]
+                self.assertFalse(source.get("official"))
+                with patch.object(feeds, "fetch", return_value=http.FetchResult(200, body.encode(), {})):
+                    pipeline.collect(self.store, [source], CFG)
+                    pipeline.collect(self.store, [source], CFG)
+                rows = [r for r in self.store.pending() if r["source"] == name]
+                self.assertEqual(len([r for r in rows if r["title"] == title]), 1)
+                if name in ("business_insider", "rozetked", "the_geek"):
+                    self.assertEqual(len(rows), 1)
+                    self.assertFalse(rows[0]["extra"].get("author_article"))
+                if name == "business_insider":
+                    self.assertIn("AI now takes bookings", rows[0]["summary"])
+
+    def test_gallery_provides_real_examples_without_following_user_links_or_refreshing_the_contest(self):
+        import json
+        from html import escape
+        from unittest.mock import patch
+        from newsbot import feeds, http, render
+        from test_editorial import iso
+        from test_source_expansion import SOURCES
+        source = SOURCES["openai_announcements"]
+        now = iso(2)
+        def entry(link, day, uid):
+            return f"""<item><title>Astra – compete for OpenAI credits</title>
+                <description>Submit at {link} by Jan 5.</description>
+                <link>https://community.openai.com/t/astra/{uid}</link><pubDate>{day}</pubDate></item>"""
+        host = "astra-games.ycombinator.com"
+        feed = "<rss><channel>" + entry(host, now, 1) + entry(host, iso(16), 2) + entry(host+".invalid", now, 3) + "</channel></rss>"
+        works = [dict(title="Lunar racetrack", description="Race a rover on the Moon", url="https://games.test/moon"),
+                 dict(title="External post", url="https://x.com/1")]
+        page = '<div data-page="' + escape(json.dumps(dict(props=dict(items=works, total=2)))) + '"></div>'
+        def fetch(url, **kwargs):
+            body = {source["url"]:feed, "https://astra-games.ycombinator.com/?sort=new":page}[url]
+            return http.FetchResult(200, body.encode(), {})
+        with patch.object(feeds, "fetch", side_effect=fetch) as wire:
+            pipeline.collect(self.store, [source], CFG)
+        self.assertEqual(wire.call_count, 2)
+        row = next(r for r in self.store.pending() if r["url"].endswith("/1"))
+        self.assertEqual(row["published"], now)
+        self.assertIn("Lunar racetrack", row["summary"])
+        self.assertNotIn("External post", row["summary"])
+        self.assertTrue(all("Lunar racetrack" not in r["summary"] for r in self.store.pending() if r != row))
+        verdict = judged(6, post_score=8, rubric="story", verdict="send",
+                         title_ru="Появились работы участников конкурса", summary_ru="Участник сделал лунную трассу.")
+        pipeline.set_verdict(self.store, row["nid"], verdict)
+        self.assertEqual(self.chosen_nids(cfg=CFG, ordinary=False, automatic=True), [row["nid"]])
+        self.assertIn('href="https://astra-games.ycombinator.com/', render.item_card(row, verdict))

@@ -122,7 +122,7 @@ def article_context(text, limit=6000):
     return "\n".join(chosen[i] for i in sorted(chosen))
 
 
-def parse_feed(payload, author=False):
+def parse_feed(payload, author=False, extended=False):
     """Parse RSS 2.0 or Atom into normalized items.
 
     Raises ValueError with a readable message when the body is not a feed.
@@ -194,9 +194,9 @@ def parse_feed(payload, author=False):
                      if local_name(child.tag).lower() == "description"), "")
             or ""
         )
-        if author:
+        if author or extended:
             body = max((summary, strip_html(children.get("content")), strip_html(children.get("encoded"))), key=len)
-            summary = article_context(body)
+            summary = article_context(body) if author else body[:1200]
         elif len(summary) > 600:
             summary = summary[:597].rstrip() + "..."
 
@@ -618,6 +618,12 @@ def collect_with_validators(source, etag=None, last_modified=None):
         with request_budget(8):
             return _read_feed(source["url"], source.get("limit"), etag, last_modified,
                               parser, timeout=8, retries=0)
+    if source.get("type") == "rss" and source.get("ai_only"):
+        from .score import ai_subject
+        def ai_posts(data):
+            return [item for item in parse_feed(data, extended=True) if ai_subject(item)]
+        return _read_feed(source["url"], source.get("limit"), etag, last_modified,
+                          ai_posts, timeout=8, retries=0)
     if source.get("type") == "rss" and source.get("author_article"):
         from .http import request_budget
         with request_budget(8):
@@ -632,3 +638,39 @@ def collect_with_validators(source, etag=None, last_modified=None):
         return items, error, validators
     items, error = collect(source)
     return items, error, {}
+
+
+def astra_examples():
+    """Read one public catalogue page. Never fetch submissions or store their URLs."""
+    from urllib.parse import urlsplit
+    result = fetch("https://astra-games.ycombinator.com/?sort=new", timeout=4, retries=0)
+    if not result.ok:
+        return []
+    match = re.search(r'data-page="([^"]+)"', result.text())
+    if not match:
+        return []
+    try:
+        works = json.loads(html.unescape(match[1]))["props"]["items"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return []
+    examples = []
+    for work in works[:24] if isinstance(works, list) else ():
+        if not isinstance(work, dict) or not isinstance(work.get("url"), str):
+            continue
+        try:
+            link = urlsplit(work["url"])
+            if (link.scheme != "https" or not link.hostname or link.username
+                    or re.search(r"(^|\.)(x\.com|twitter\.com|t\.me|telegram\.me|xcancel\.com)$",
+                                 link.hostname.rstrip("."))):
+                continue
+        except ValueError:
+            continue
+        name, description = work.get("title"), work.get("description") or ""
+        if not isinstance(name, str) or not name.strip() or not isinstance(description, str):
+            continue
+        text = strip_html(name)[:70] + " – " + strip_html(description)[:160]
+        if not re.search(r"https?://", text, re.I):
+            examples.append(" ".join(text.split()))
+        if len(examples) == 2:
+            break
+    return examples

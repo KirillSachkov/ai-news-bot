@@ -651,6 +651,25 @@ def enrich_article_tip(store, items, source, cfg):
             tip["extra"] = dict(tip.get("extra") or {}, feature_article=True)
 
 
+def enrich_gallery(store, items, source, cfg):
+    if source["name"] != "openai_announcements":
+        return
+    for item in items:
+        if (not item["url"].startswith("https://community.openai.com/")
+                or not re.search(r"\bAstra\b", item["title"], re.I)
+                or not re.search(r"(?<![\w.-])astra-games\.ycombinator\.com(?=[/\s]|$)", item.get("summary") or "")
+                or too_old_to_send(item, cfg) or store.exists(item["uid"]) or store.exists_url(item["url"])):
+            continue
+        try:
+            examples = feeds.astra_examples()
+        except (OSError, ValueError, TimeoutError):
+            return
+        if examples:
+            item["summary"] = "Галерея работ YC. Примеры из каталога – " + " / ".join(examples) + "\n" + item["summary"]
+            item["extra"] = dict(item.get("extra") or {}, astra_gallery=True)
+        return
+
+
 def collect(store, sources, cfg, verbose=False):
     """Fetch every enabled source and store new items. Returns stats."""
     stats = {"sources": 0, "ok": 0, "failed": 0, "fetched": 0, "new": 0,
@@ -674,6 +693,7 @@ def collect(store, sources, cfg, verbose=False):
                 if not error:
                     enrich_model_tips(store, items, source)
                     enrich_article_tip(store, items, source, cfg)
+                    enrich_gallery(store, items, source, cfg)
         except Exception as exc:
             items, error, validators = [], "%s: %s" % (type(exc).__name__, exc), {}
         if source.get("type") == "pricing" and not error:
@@ -745,7 +765,7 @@ def collect(store, sources, cfg, verbose=False):
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
                 if source.get("type") in ("rss", "listing") and (
                         name == "openai_announcements" or source.get("official")
-                        or source.get("author_article") or scoring.model_schedule_report(item) or
+                        or source.get("author_article") or source.get("ai_only") or scoring.model_schedule_report(item) or
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
                     store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)),

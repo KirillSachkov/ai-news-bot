@@ -132,6 +132,10 @@ CREATE INDEX IF NOT EXISTS idx_ideas_date ON ideas(published);
 CREATE TABLE IF NOT EXISTS comparison_checkpoint (
     channel TEXT PRIMARY KEY, post INTEGER NOT NULL, stamp TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS comparison_events (
+    channel TEXT NOT NULL, post INTEGER NOT NULL, stamp TEXT NOT NULL, label TEXT NOT NULL,
+    PRIMARY KEY(channel,post)
+);
 CREATE TABLE IF NOT EXISTS comparison_topics (
     channel TEXT NOT NULL, post INTEGER NOT NULL, stamp TEXT NOT NULL, kind TEXT NOT NULL,
     topic TEXT NOT NULL, PRIMARY KEY(channel,post,topic)
@@ -196,6 +200,14 @@ def decode_extra(row):
         except ValueError:
             row["extra"] = {}
     return row
+
+
+def queue_extra(item):
+    from .score import story_pitch
+    extra = dict(item.get("extra") or {})
+    if story_pitch(item):
+        extra["story_pitch"] = True
+    return json.dumps(extra, ensure_ascii=False)
 
 
 def outlet_name(source):
@@ -303,6 +315,7 @@ _GENERIC_TOKENS = {
 _COMMON_ENTITIES = {
     "openai", "anthropic", "claude", "chatgpt", "gpt", "google", "deepmind",
     "microsoft", "meta", "nvidia", "apple", "amazon", "gemini", "copilot",
+    "code", "claude-code", "codex", "opus", "sonnet", "haiku", "cursor", "deepseek",
     "llama", "mistral", "huggingface", "hugging", "face", "grok", "xai",
 }
 
@@ -376,7 +389,7 @@ class Store:
                         item["title"], item.get("url"),
                         canonical_url(item.get("url")),
                         item.get("summary"), item.get("published"), utc_now(),
-                        json.dumps(item.get("extra") or {}, ensure_ascii=False),
+                        queue_extra(item),
                     ),
                 )
                 self.db.commit()
@@ -502,6 +515,9 @@ class Store:
             sql = ("SELECT * FROM items WHERE status='pending' "
                    "AND (json_extract(extra, '$.announcement') IS NOT NULL OR json_extract(extra, '$.author_article')=1 "
                    "OR json_extract(extra, '$.feature_report')=1) "
+                   "ORDER BY discovered DESC, nid DESC LIMIT ?")
+        elif order == "pitches":
+            sql = ("SELECT * FROM items WHERE status='pending' AND json_extract(extra, '$.story_pitch')=1 "
                    "ORDER BY discovered DESC, nid DESC LIMIT ?")
         elif order == "fresh":
             sql = ("SELECT * FROM items WHERE status='pending' "
@@ -897,7 +913,7 @@ class Store:
         """
         # Title plus the opening of the summary: a full abstract adds dozens
         # of generic technical words that drown the identifying names.
-        from .events import identity
+        from .events import identity, subject
         event = identity({"title": title, "summary": summary})
         entities = entity_tokens(title, (summary or "")[:300])
         signature = " ".join(sorted(
@@ -906,8 +922,12 @@ class Store:
         # Let the semantic repeat check decide across distinct articles.
         if author_url:
             event = "article:" + canonical_url(author_url)
+        kind = subject(title, event)
         if event:
             signature = "@" + event
+        elif kind:
+            signature = kind + "|" + signature
+        mine = set(signature.rpartition("|")[2].split())
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(minutes=window_minutes)).isoformat(timespec="seconds")
 
@@ -923,6 +943,18 @@ class Store:
                     if signature == row["signature"]:
                         best_id = row["story_id"]
                         break
+                    continue
+                # Old untyped seeds cannot absorb a specific action just
+                # because the same people and products are named.
+                other_kind, _, words = (row["signature"] or "").rpartition("|")
+                if kind != other_kind:
+                    continue
+                theirs = set(words.split())
+                common = mine & theirs
+                distinct = common - _COMMON_ENTITIES - _GENERIC_TOKENS
+                # Incidental matches in the abstracts cannot identify two
+                # projects whose headlines share only the same brands.
+                if not distinct and common & _COMMON_ENTITIES:
                     continue
                 try:
                     core = set(json.loads(row["entities"] or "[]"))
@@ -942,7 +974,7 @@ class Store:
                     # count alone merged 71 papers into one "story".
                     # Beyond that, two shared names are evidence only when one
                     # of them is not a household name.
-                    if overlap >= 0.5 and (len(shared) >= 3 or rare):
+                    if overlap >= 0.5 and rare:
                         rank = 1.0 + overlap + 0.5 * len(rare)
                 if rank == 0.0 and signature and row["signature"]:
                     # Word-set overlap, not string similarity. Comparing two
@@ -951,10 +983,11 @@ class Store:
                     # Apple interview and a Russian 5G item once landed in the
                     # same story: unrelated sentences in one language share a
                     # lot of letters in sorted order.
-                    mine = set(signature.split())
-                    theirs = set(row["signature"].split())
-                    common = mine & theirs
-                    if len(common) >= 3:
+                    if len(common) >= 3 and distinct:
+                        # An extended headline can quote almost the whole
+                        # shorter claim while the two abstracts barely overlap.
+                        if len(distinct) >= 4 and len(common) >= .8 * min(len(mine), len(theirs)):
+                            rank = .8
                         union = mine | theirs
                         jaccard = len(common) / float(len(union) or 1)
                         if jaccard >= fuzzy:
@@ -1060,7 +1093,7 @@ class Store:
                 UPDATE OR IGNORE items SET uid=?,url=?,source=?,source_group=?,title=?,summary=?,published=?,extra=?,
                                            status='pending',score=0,ready_at=NULL
                 WHERE nid=? AND """ + eligible, (item["uid"], item["url"], item["source"], item.get("source_group"), item["title"],
-                  item.get("summary") or "", item["published"], json.dumps(item.get("extra") or {}), nid, *params))
+                  item.get("summary") or "", item["published"], queue_extra(item), nid, *params))
             if updated.rowcount:
                 # A previously judged headline has different evidence; its
                 # verdict and repeat checks must not mask the publisher's copy.

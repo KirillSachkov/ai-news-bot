@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from . import pipeline, render, preferences
 from .store import canonical_url, utc_now
+from .comparison_events import event_label
 
 
 def handle(value):
@@ -50,13 +51,26 @@ def prune(store):
     with store.db:
         store.db.execute("DELETE FROM comparison_links WHERE stamp < ?", (start,))
         store.db.execute("DELETE FROM comparison_checkpoint WHERE stamp < ?", (start,))
+        store.db.execute("DELETE FROM comparison_events WHERE stamp < ?", (start,))
         store.db.execute("DELETE FROM comparison_topics WHERE stamp < ?", (start,))
 
 
-def record(store, channel, post, stamp, urls, kind, topics=()):
+def record(store, channel, post, stamp, urls, kind, topics=(), text=None):
+    """Public previews replace the whole post. A forward may arrive before the first poll."""
     with store.db:
+        if kind == "reference" or text is not None:
+            store.db.execute("DELETE FROM comparison_links WHERE channel=? AND post=?", (channel, post))
+            store.db.execute("DELETE FROM comparison_topics WHERE channel=? AND post=?", (channel, post))
+            store.db.execute("DELETE FROM comparison_events WHERE channel=? AND post=?", (channel, post))
+        elif store.db.execute("SELECT 1 FROM comparison_links WHERE channel=? AND post=?",
+                              (channel, post)).fetchone():
+            return
         store.db.executemany("INSERT OR IGNORE INTO comparison_links VALUES (?,?,?,?,?)",
                              [(channel, post, stamp, url, kind) for url in urls or [""]])
+        if kind == "reference":
+            label = event_label(text or "")
+            store.db.execute("INSERT INTO comparison_events VALUES (?,?,?,?)",
+                             (channel, post, stamp, label))
         store.db.executemany("INSERT OR IGNORE INTO comparison_topics VALUES (?,?,?,?,?)",
                              [(channel, post, stamp, kind, topic) for topic in topics])
 
@@ -79,12 +93,29 @@ def diagnosis(store, row):
     stages = {"stale":"истёк срок публикации", "expired":"истекло ожидание",
               "duplicate":"отмечено повтором", "digest_sending":"ждёт подтверждения доставки",
               "dropped":"первый сбор"}
-    if row["status"] in stages:
-        return stages[row["status"]]
     pipeline.ensure_verdict_table(store)
     verdict = pipeline.get_verdict(store, row["nid"]) or {}
+    stage = stages.get(row["status"])
+    if row["status"] == "digest_sending":
+        return stage
+    if row["status"] == "duplicate":
+        check = store.db.execute("SELECT duplicate_of FROM dedup_checks WHERE nid=?", (row["nid"],)).fetchone()
+        if check and check[0]:
+            return stage + " №%d" % check[0]
+    if stage:
+        # Delivery history outlives the short-lived story cache.
+        sent = store.db.execute("""
+            SELECT nid FROM items WHERE story_id=(SELECT story_id FROM items WHERE nid=?)
+            AND sent_at IS NOT NULL ORDER BY sent_at LIMIT 1
+        """, (row["nid"],)).fetchone()
+        if sent:
+            return stage + " · в группе отправлена №%d" % sent[0]
     if verdict.get("verdict") == "skip":
-        return "редактор пропустил · " + render.esc_clip(verdict.get("reason") or "низкая оценка", 120)
+        score = verdict.get("score")
+        label = " · %g/10" % score if type(score) in (float, int) else ""
+        return "редактор пропустил" + label + " · " + render.esc_clip(verdict.get("reason") or "низкая оценка", 120)
+    if stage:
+        return stage + (" · без оценки" if not verdict else "")
     if row["status"] == "rejected":
         return "отклонено при отборе"
     return "ждёт проверки или отбора" if verdict else "нет оценки редактора"
@@ -153,15 +184,84 @@ def topic_report(store, start):
     return lines if len(lines) > 1 else []
 
 
+def event_report(store, start, references, exact):
+    """Count posts separately from canonical links, including linkless posts."""
+    labels = {(r["channel"], r["post"]): (r["label"], r["stamp"])
+              for r in store.db.execute("SELECT * FROM comparison_events WHERE stamp BETWEEN ? AND ? ORDER BY stamp DESC",
+                                        (start, utc_now()))}
+    if not labels:
+        return []
+    wanted = {label for label, _ in labels.values()} - {"", "ambiguous"}
+    matches = defaultdict(list)
+    window = timedelta(days=3)
+    if wanted:
+        cutoff = (datetime.fromisoformat(start) - window).isoformat()
+        rows = store.db.execute("""SELECT nid, curl, title, substr(summary,1,750) AS summary,
+            discovered, sent_at, ready_at, status FROM items
+            WHERE discovered>=? AND status!='signal'""", (cutoff,))
+        for row in rows:
+            key = event_label(row["title"], row["summary"])
+            if key in wanted:
+                matches[key].append(row)
+    counts, deliveries, misses = Counter(), [], []
+    for post, (label, stamp) in labels.items():
+        urls = references.get(post)
+        if not urls:
+            continue
+        direct = [exact[url] for url in sorted(urls) if exact.get(url)]
+        if any(r["sent_at"] for r in direct):
+            counts["exact"] += 1
+            continue
+        when = datetime.fromisoformat(stamp)
+        candidates = [r for r in matches[label]
+                      if r["curl"] not in urls and abs(datetime.fromisoformat(r["discovered"]) - when) <= window]
+        sent = [r for r in candidates if r["sent_at"]]
+        if len(sent) > 1 or label == "ambiguous":
+            counts["ambiguous"] += 1
+            continue
+        if sent:
+            counts["sent"] += 1
+            row = sent[0]
+        elif direct:
+            counts["direct"] += 1
+            row = direct[0]
+        elif candidates:
+            counts["possible"] += 1
+            row = min(candidates, key=lambda r: abs(datetime.fromisoformat(r["discovered"]) - when))
+        else:
+            counts["absent" if label else "unknown"] += 1
+            continue
+        kind = "та же ссылка" if row in direct else "вероятно"
+        details = deliveries if row["sent_at"] else misses
+        if len(details) >= 12:
+            continue
+        detail = diagnosis(store, row)
+        if sent and direct:
+            detail += " · по ссылке №%d – %s" % (direct[0]["nid"], diagnosis(store, direct[0]))
+        details.append('<a href="https://t.me/%s/%s">@%s</a> · %s №%d · %s' %
+                       (post[0], post[1], post[0], kind, row["nid"], detail))
+    return [
+        "<b>События в постах других каналов</b> · оценка по признакам за ±3 дня",
+        "Доставлено по ссылке · %d · Вероятно доставлено · %d" % (counts["exact"], counts["sent"]),
+        "Без доставки · по ссылке %d · вероятно в сборе %d" % (counts["direct"], counts["possible"]),
+        "Не найдено · %d · Недостаточно данных · %d · Неоднозначно · %d" %
+        (counts["absent"], counts["unknown"], counts["ambiguous"]),
+        *deliveries, *misses,
+    ]
+
+
 def report(store):
     start = week_start()
     rows = store.db.execute("""SELECT * FROM comparison_links WHERE stamp BETWEEN ? AND ?
                                ORDER BY stamp""", (start, utc_now()))
     first, own, posts = {}, {}, set()
     channels = defaultdict(dict)
+    references = defaultdict(set)
     for row in rows:
         key, name = row["url"], row["channel"]
         posts.add((name, row["post"]))
+        if row["kind"] == "reference":
+            references[name, row["post"]].add(key)
         if not key:
             continue
         if row["kind"] == "own":
@@ -202,6 +302,7 @@ def report(store):
         lines.append("@%s · раньше %d из %d" % (name, count, len(entries)))
     lines.append("Свой канал · ссылок %d · доставлено до поста %d" %
                  (len(own), sum((lead(key, row) or 0) > 0 for key, row in own.items())))
+    lines.extend(event_report(store, start, references, results))
     lines.extend(topic_report(store, start))
     if misses:
         lines.append("<b>Последние опоздания и пропуски</b>")
@@ -229,6 +330,14 @@ def poll(store, cfg, stop=None):
     for name, kind in channels(cfg).items():
         known = store.db.execute("SELECT post FROM comparison_checkpoint WHERE channel=? AND stamp>=?",
                                  (name, start)).fetchone()
+        # On upgrade, backfill public observations made before event labels
+        # existed. Only retire the old checkpoint after a successful pass.
+        if known and kind == "reference" and store.db.execute("""
+                SELECT 1 FROM comparison_links l LEFT JOIN comparison_events e
+                ON l.channel=e.channel AND l.post=e.post
+                WHERE l.channel=? AND l.kind='reference' AND l.stamp>=? AND e.label IS NULL LIMIT 1
+                """, (name, start)).fetchone():
+            known = None
         newest = None
         before = None
         try:
@@ -255,8 +364,8 @@ def poll(store, cfg, stop=None):
                     newest = max(newest or (0, ""), (int(number), stamp))
                     body = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', rest, re.S)
                     hrefs = re.findall(r'href="([^"]+)"', body[1]) if body else []
-                    topics = classify(feeds.strip_html(body[1])) if body else []
-                    record(store, name, int(number), stamp, links(map(unescape, hrefs)), kind, topics)
+                    text = feeds.strip_html(body[1]) if body else ""
+                    record(store, name, int(number), stamp, links(map(unescape, hrefs)), kind, classify(text), text)
                 if not ids:
                     if not before:
                         raise ValueError("empty preview")
@@ -268,6 +377,13 @@ def poll(store, cfg, stop=None):
                     return
             if newest:
                 with store.db:
+                    if kind == "reference" and not known:
+                        # Old posts outside the public preview stay unknown.
+                        store.db.execute("""
+                            INSERT OR IGNORE INTO comparison_events(channel,post,stamp,label)
+                            SELECT channel,post,stamp,'' FROM comparison_links
+                            WHERE channel=? AND kind='reference' AND stamp>=?
+                        """, (name, start))
                     store.db.execute("INSERT OR REPLACE INTO comparison_checkpoint VALUES (?,?,?)",
                                      (name, *newest))
         except (ValueError, OSError, OverflowError):

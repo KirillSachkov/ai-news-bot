@@ -40,6 +40,11 @@ _PAIR = re.compile(r"\s*(?:(?:, )?(?:and|и|&)|,)\s+(.+)$", re.I)
 _VARIANT = re.compile(r"(gpt[ -]?\d+(?:\.\d+)*)[ -](mini|nano|astra|sol)", re.I)
 
 
+def model_keys(title):
+    """Only explicit model names and versions, without surrounding prose."""
+    return {_model_key(match.group()) for match in _MODEL.finditer(normalized_title(title))}
+
+
 def _bundle_names(model, after):
     """Parse explicit lists and known shorthand pairs. Never treat arbitrary prose as a model."""
     editions = re.split(r":|\.\s|\s+-\s|,\s+(?:calling|priced|debuts?)\b|\s+\(|\s+(?:for|with|для)\b|\s+at\b(?=.*\bpric)",
@@ -255,3 +260,47 @@ def feature_notice(item):
                         summary_ru="В публикации на %s описана новая функция – %s." % (link.hostname, capability),
                         feature_notice=True)
     return None
+
+
+def subject(title, key):
+    """Distinguish concrete follow-ups from other news about the same product."""
+    if key.startswith(("release:", "bundle:")):
+        return "launch"
+    if re.search(r"\b(?:guide|tutorial|how to|гайд\w*|руководств\w*|инструкци\w*)\b", title, re.I):
+        return "guide"
+    if re.search(r"\b(?:podcast|interview|подкаст\w*|интервью)\b", title, re.I):
+        return "interview"
+    if re.search(r"\b(?:gateway|шлюз\w*)\b", title, re.I):
+        return "gateway"
+    if re.search(r"\b(?:shadow company|agent teams|team structure|self.organiz\w*|команд\w* агент\w*|самоорганизац\w*)\b", title, re.I):
+        return "organization"
+    if re.search(r"\b(?:workflow\w*|how .{1,72} (?:uses|works|changed)|the way \w+ works|"
+                 r"как .{1,40} (?:работает|использует)|при[её]мы работы)\b", title, re.I):
+        return "workflow"
+    return ""
+
+
+# Only concrete methods in the copy can distinguish a new practical article
+# from an older general announcement. A headline like "Guide to X" cannot.
+_METHODS = {
+    "checks": r"claude\.md|agents\.md|time limits?|провер[ок]\w*|лимит\w* (?:по )?времен\w*",
+    "prompt": r"prompting|system prompt|промпт\w*|системн\w* инструкци\w*",
+    "sessions": r"cloud|autonomous sessions?|облак\w*|облачн\w*|автономн\w* сесси\w*",
+    "review": r"(?:code|pr) review|reviewing (?:prs|pull requests)|ревью|пул.реквест\w*",
+    "gateway": r"gateway|шлюз\w*",
+    "automation": r"browser control|управл\w* браузер\w*",
+}
+
+
+def methods(text):
+    return {name for name, pattern in _METHODS.items()
+            if re.search(r"\b(?:" + pattern + r")\b", text, re.I)}
+
+
+def independent_followup(new, previous):
+    """Keep unknown cases and previously reported methods in the editor's list."""
+    return (new["subject"] in {"guide", "workflow", "gateway"} and new["methods"]
+            and previous["subject"] in {"launch", "organization", "interview"}
+            and not (new["event"] and new["event"] == previous["event"])
+            and new["methods"].isdisjoint(previous["methods"])
+            and new["url"] != previous["url"])

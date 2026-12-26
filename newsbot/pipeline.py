@@ -206,12 +206,18 @@ def event_tokens(text):
 
 def recent_entry(row, verdict):
     verdict = verdict or {}
+    identity = headlines.identity(row)
+    title, paragraphs = render.repeat_copy(row, verdict) or ("", [])
+    angles = [text for _, text, _ in render.article_angles(row, verdict)]
     return {
         "nid": row.get("nid"),
         "story_id": row.get("story_id"),
         "title": row.get("title") or "",
         "title_ru": str(verdict.get("title_ru") or ""),
-        "identity": headlines.identity(row),
+        "identity": identity,
+        "subject": headlines.subject(row.get("title") or "", identity),
+        "url": canonical_url(row.get("url")),
+        "methods": headlines.methods(" ".join([title, *paragraphs, *angles])),
         "article": bool((row.get("extra") or {}).get("author_article")),
         "card": (row, verdict),
         "event": event_tokens(verdict.get("event")),
@@ -270,13 +276,16 @@ def matches_recent(row, verdict, recent):
             continue
         if mine["story_id"] and other["story_id"] == mine["story_id"]:
             return other
+        if headlines.independent_followup(mine, other):
+            continue
         if mine["identity"] and other.get("identity"):
             if mine["identity"] == other["identity"]:
                 return other
             continue
         if mine["article"] and other.get("article"):
             continue
-        if _names_nothing_new(mine_event, other["event"] - _EVENT_VERBS):
+        if ((mine_event & other["event"]) - _COMMON_ENTITIES - _EVENT_VERBS
+                and _names_nothing_new(mine_event, other["event"] - _EVENT_VERBS)):
             return other
         rare = (mine["entities"] & other["entities"]) - _COMMON_ENTITIES
         if len(rare) >= 2 and _names_nothing_new(mine["entities"], other["entities"]):
@@ -344,8 +353,10 @@ def fresh_candidates(store, limit):
     rows = store.pending(limit=limit, order="fresh")
     if len(rows) == limit:
         ids = {row["nid"] for row in rows}
-        rows.extend(row for row in store.pending(limit=limit, order="announcements")
-                    if row["nid"] not in ids)
+        for order in ("announcements", "pitches"):
+            extra = [row for row in store.pending(limit=limit, order=order) if row["nid"] not in ids]
+            rows.extend(extra)
+            ids.update(row["nid"] for row in extra)
     return rows
 
 
@@ -358,7 +369,8 @@ def delivery_candidates(store, cfg):
                       if row["nid"] not in ranked_ids and
                       (scoring.model_schedule_report(row) or headlines.feature_report(row) or headlines.launch_report(row)
                        or (row.get("extra") or {}).get("announcement")
-                       or (row.get("extra") or {}).get("author_article")))
+                       or (row.get("extra") or {}).get("author_article")
+                       or (row.get("extra") or {}).get("story_pitch")))
     return ranked
 
 
@@ -395,6 +407,15 @@ def reopen_author_repeats(store, cfg, recent):
                 store.db.execute("UPDATE items SET status='pending' WHERE nid=?", (nid,))
 
 
+def post_candidate(row, verdict, cfg, mode):
+    """Only explicit approval may use an existing quiet idea slot."""
+    post_score = (verdict or {}).get("post_score")
+    return (cfg.get("ideas_per_day", 0) > 0 and mode not in ("less", "normal", "digest")
+            and type(post_score) in (float, int) and max(7, float(cfg.get("min_score", 7))) <= post_score <= 10
+            and verdict.get("verdict") == "send" and verdict.get("score", 0) >= 5
+            and scoring.practical_idea(row) and not digest_only(row, mode))
+
+
 def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
     """Ask the editor about repeats for the items that could go out next.
 
@@ -423,7 +444,7 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
     for row in delivery_candidates(store, cfg):
         if attempts.get(row["nid"], {}).get("failures", 0) >= max_failures:
             continue
-        if ((row.get("extra") or {}).get("price_change") or restricted(row, cfg)
+        if ((row.get("extra") or {}).get("price_change") or restricted(row, cfg) or scoring.promotion(row)
                 or row["source"] in references or too_old_to_send(row, cfg)):
             continue
         verdict = get_verdict(store, row["nid"])
@@ -433,7 +454,8 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
         if stats["sent_nid"]:
             continue
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
-        if value >= min_score and not matches_recent(row, verdict, recent):
+        if ((value >= min_score or post_candidate(row, verdict, cfg, priority(user_rules, row)))
+                and not matches_recent(row, verdict, recent)):
             row["_schedule_priority"] = verdict.get("verdict") == "send" and priority_report(row, cfg, user_rules)
             row["_confirmed"] = (confirmed(row, index.get(row["source"], {}), cfg)
                                  and priority(user_rules, row) not in ("less", "digest"))
@@ -454,13 +476,16 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
         if remaining <= 0:
             break
         other = None
-        if recent:
+        # Leave every plausible retelling in the list, with contiguous indices.
+        entry = recent_entry(row, verdict)
+        comparable = [r for r in recent if not headlines.independent_followup(entry, r)]
+        if comparable:
             if calls >= limit:
                 break
             calls += 1
             try:
                 with http.request_budget(remaining):
-                    duplicate_index = llm.same_story(row, verdict, recent)
+                    duplicate_index = llm.same_story(row, verdict, comparable)
             except Exception as exc:
                 denied = str(exc) == "editor budget exhausted"
                 if denied:
@@ -482,8 +507,8 @@ def check_repeats(store, sources, cfg, llm, limit=None, priority_only=False):
                 if denied:
                     return calls - 1
                 continue
-            if duplicate_index is not None and 0 <= duplicate_index < len(recent):
-                other = recent[duplicate_index]
+            if duplicate_index is not None and 0 <= duplicate_index < len(comparable):
+                other = comparable[duplicate_index]
                 if distinct_activity(row, verdict, other, recent):
                     other = None
         save_repeat_state(store, row["nid"], last_id, other["nid"] if other else None)
@@ -628,6 +653,25 @@ def enrich_article_tip(store, items, source, cfg):
             tip["extra"] = dict(tip.get("extra") or {}, feature_article=True)
 
 
+def enrich_gallery(store, items, source, cfg):
+    if source["name"] != "openai_announcements":
+        return
+    for item in items:
+        if (not item["url"].startswith("https://community.openai.com/")
+                or not re.search(r"\bAstra\b", item["title"], re.I)
+                or not re.search(r"(?<![\w.-])astra-games\.ycombinator\.com(?=[/\s]|$)", item.get("summary") or "")
+                or too_old_to_send(item, cfg) or store.exists(item["uid"]) or store.exists_url(item["url"])):
+            continue
+        try:
+            examples = feeds.astra_examples()
+        except (OSError, ValueError, TimeoutError):
+            return
+        if examples:
+            item["summary"] = "Галерея работ YC. Примеры из каталога – " + " / ".join(examples) + "\n" + item["summary"]
+            item["extra"] = dict(item.get("extra") or {}, astra_gallery=True)
+        return
+
+
 def collect(store, sources, cfg, verbose=False):
     """Fetch every enabled source and store new items. Returns stats."""
     stats = {"sources": 0, "ok": 0, "failed": 0, "fetched": 0, "new": 0,
@@ -651,6 +695,7 @@ def collect(store, sources, cfg, verbose=False):
                 if not error:
                     enrich_model_tips(store, items, source)
                     enrich_article_tip(store, items, source, cfg)
+                    enrich_gallery(store, items, source, cfg)
         except Exception as exc:
             items, error, validators = [], "%s: %s" % (type(exc).__name__, exc), {}
         if source.get("type") == "pricing" and not error:
@@ -722,7 +767,7 @@ def collect(store, sources, cfg, verbose=False):
             if store.exists(item["uid"]) or store.exists_url(item.get("url")):
                 if source.get("type") in ("rss", "listing") and (
                         name == "openai_announcements" or source.get("official")
-                        or source.get("author_article") or scoring.model_schedule_report(item) or
+                        or source.get("author_article") or source.get("ai_only") or scoring.model_schedule_report(item) or
                         source.get("editorial_fallback") and render.publisher_excerpt(item)):
                     ensure_verdict_table(store)
                     store.adopt_publisher_copy(item, int(cfg.get("corroboration_window_minutes", 360)),
@@ -911,6 +956,9 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
             # Collected before the source became a reference channel.
             store.mark(row["nid"], "signal")
             continue
+        if scoring.promotion(row):
+            store.mark(row["nid"], "rejected")
+            continue
         source_cfg = index.get(row["source"], {"weight": 1.0})
         value, reasons, keywords = scoring.score_item(row, source_cfg, weights, cfg=cfg)
         mode = priority(user_rules, row)
@@ -997,6 +1045,12 @@ def rerank_pending(store, sources, cfg, llm=None, verbose=False, fast=False):
             stories.add(story)
     lanes = [event_slots[:int(cfg.get("event_llm_slots", 2))],
              practical[:int(cfg.get("practical_llm_slots", 3))], general]
+    # A concrete case can compete with high keyword counts even in an
+    # ordinary media feed. Rotate one place inside the existing allowance.
+    pitches = [r for r in eligible if r["score"] >= floor - 2 and not yields(r)
+               and priority(user_rules, r) not in ("less", "digest") and scoring.story_pitch(r)]
+    if pitches and cfg.get("practical_llm_slots", 3):
+        lanes.insert(0, pitches[:1])
     turn = int(store.kv_get("editor_shortlist_turn", "0")) % len(lanes)
     ordered = []
 
@@ -1330,13 +1384,14 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
     from .preferences import rules, priority
     user_rules = rules(store)
     candidates = []
+    idea_slot = automatic and live and not digest and cfg.get("ideas_per_day") and store.delivery_slot_available("idea", cfg)
     for row in pending:
         if restricted(row, cfg) or row["source"] in references:
             # Collected before the source became a reference channel.
             if not dry:
                 store.mark(row["nid"], "signal")
             continue
-        if not render.source_link(row.get("url")):
+        if scoring.promotion(row) or not render.source_link(row.get("url")):
             if not dry:
                 store.mark(row["nid"], "rejected")
             continue
@@ -1404,7 +1459,12 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         value = effective_score(row, store, cfg, stats=stats, verdict=verdict)
         if template or publisher_digest or (announcement and not verdict and cfg.get("official_fallback")):
             value = max(value, min_score)
-        if value < min_score:
+        post = idea_slot and not unseen and post_candidate(row, verdict, cfg, mode)
+        # A low news score approved for post potential alone must never
+        # borrow an ordinary or urgent slot, even after preference bonuses.
+        post_only = (verdict and "post_score" in verdict and verdict.get("verdict") == "send"
+                     and base < min_score)
+        if (value < min_score or post_only) and not post:
             reasons["below_threshold"] += 1
             continue
         if not template and matches_recent(row, verdict, recent):
@@ -1431,6 +1491,13 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         only_digest = digest_only(row, mode) or publisher_digest
         if mode in ("less", "normal") or only_digest or age > 12 or render.original_only(verdict):
             breaking = False
+        if post_only or value < min_score:
+            breaking = False
+        if idea_slot:
+            practical = source_cfg.get("editorial_lane") == "practical" or (verdict or {}).get("rubric") == "tool"
+            row["_idea"] = bool(not breaking and (post or (
+                verdict and verdict.get("verdict") == "send" and mode not in ("less", "normal")
+                and practical and scoring.practical_idea(row))))
         if evening and (mode == "less" or breaking or (verdict and verdict.get("verdict") != "send")):
             continue
         if live and not digest and only_digest:
@@ -1445,14 +1512,7 @@ def select_due(store, sources, cfg, force=False, dry=False, llm=None, digest=Fal
         store.record_ready(row for _, _, row, _ in candidates)
     candidates.sort(key=lambda entry: (entry[2]["_launch"], entry[2]["_confirmed"], entry[0], entry[2].get("discovered") or ""),
                     reverse=True)
-    if (automatic and live and not digest and cfg.get("ideas_per_day")
-            and store.delivery_slot_available("idea", cfg)):
-        for _, breaking, row, verdict in candidates:
-            source = index.get(row["source"], {})
-            row["_idea"] = bool(not breaking and verdict and verdict.get("verdict") == "send"
-                                and priority(user_rules, row) not in ("less", "normal")
-                                and (source.get("editorial_lane") == "practical" or verdict.get("rubric") == "tool")
-                                and scoring.practical_idea(row))
+    if idea_slot:
         candidates.sort(key=lambda entry: entry[2]["_idea"], reverse=True)
     if live and not digest and breaking_budget and gap_breaking >= breaking_gap:
         candidates.sort(key=lambda entry: entry[1], reverse=True)

@@ -416,8 +416,59 @@ def practical_idea(item):
     if re.search(r"\b(?:alpha|nightly|canary|rc)\d*\b|\bv?\d+\.\d+\.\d+$|"
                  r"\bhiring\b|ваканси", title, re.I):
         return False
-    return bool(re.search(
+    return story_pitch(item) or bool(re.search(
         r"\b(?:ai|llms?|mcp|agents?|agentic|gpt|gemini|claude|codex|cursor|ollama|rag|"
         r"openai|anthropic|local models?|inference|prompt\w*|evals?|context window|"
         r"ии|агент\w*|нейросет\w*|промпт\w*|контекст\w*|локальн\w* модел\w*)\b",
         title + " " + (item.get("summary") or "")[:700], re.I))
+
+
+def promotion(item):
+    """Exclude explicit pitches. A contest needs actual published examples."""
+    title = item.get("title") or ""
+    text = title + " " + (item.get("summary") or "")[:1200]
+    if ((item.get("extra") or {}).get("is_ad")
+            or re.search(r"\berid\s*[:=]|\bпартн[её]рский материал\b", text, re.I)
+            or re.search(r"^\W*(?:реклама|sponsored|advertisement|промокод|вакансия|скидк\w* на|купон на)\b|"
+                         r"\b(?:we(?:'re| are) hiring|job opening|use coupon)\b", title, re.I)):
+        return True
+    if re.search(r"\b(?:compete for|win \$|enter (?:the |our )?contest|участвуй\w* в конкурсе|"
+                 r"розыгрыш призов|конкурс на лучший|выиграй\w* приз)", title, re.I):
+        return not re.search(r"\b(?:gallery of|winning entries|submissions gallery|галере\w* (?:работ|проектов)|"
+                             r"работы (?:участников|победителей))\b", text, re.I)
+    return False
+
+
+_AI_SUBJECT = re.compile(
+    r"\b(?:ai|artificial intelligence|llms?|gpt|gemini|claude|codex|chatgpt|openai|anthropic|"
+    r"opus \d|sonnet \d|нейросет\w*|ии|искусственн\w* интеллект\w*|алис[ау] (?:ai|научил\w*))\b", re.I)
+
+
+def ai_subject(item):
+    return bool(_AI_SUBJECT.search(item["title"] + " " + (item.get("summary") or "")[:1200]))
+
+
+# Require both context and action. This signal is only for assessment, never
+# confirmation or urgency. Keep it independent of the regular news score.
+_CASES = (
+    (r"student|teenager|high school|schoolboy|schoolgirl|1[0-9]-year-old|школьни|подрост|студент",
+     r"built|created|developed|launched|проект|создал|сделал|разработал"),
+    (r"engineer|developer|programmer|инженер|разработчик|программист",
+     r"franchise|quit|left .{0,30} to|career change|сменил|уволил|уш[её]л|занял"),
+    (r"(?:safety|research|безопасност|исследован)", r"staff shortage|can.t hire|talent shortage|дефицит|нехватк"),
+    (r"\bdemos?\b|experimen|simulat|инсцениров|демонстрац|эксперимент",
+     r"test|compared|tested|built|провер|сравн|испытал|показал"),
+    (r"contest|compete|конкурс", r"gallery|winning entries|галере|работы участник"),
+    (r"browser|браузер", r"control|automat|agent|управл|агент|выполня"),
+    (r"tokens?|токен|effort|max out", r"cost|usage|compar|vs\b|consum|расход|сравн|стоимост"),
+    (r"codex|claude|chatgpt", r"(?:reset|сброс|обнули).{0,30}(?:limit|лимит)|(?:limit|лимит).{0,30}(?:reset|сброс)"),
+    (r"podcast (?:with|episode)|interview with|подкаст с|интервью с", r"claude code|codex|chatgpt|openai|anthropic"),
+)
+_CASE_PATTERNS = [(re.compile(subject, re.I), re.compile(action, re.I)) for subject, action in _CASES]
+
+
+def story_pitch(item):
+    if not ai_subject(item) or uncertain_event(item) or parody(item["title"]) or promotion(item):
+        return False
+    text = item["title"] + " " + (item.get("summary") or "")[:750]
+    return any(subject.search(text) and action.search(text) for subject, action in _CASE_PATTERNS)

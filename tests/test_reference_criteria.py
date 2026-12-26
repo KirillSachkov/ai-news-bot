@@ -324,3 +324,35 @@ class ReferenceTopics(StoreCase):
         editor = BorderlineEditor()
         pipeline.rerank_pending(self.store, [], dict(CFG, llm_fast_max_per_cycle=1, pending_scan_limit=1), editor, fast=True)
         self.assertEqual(editor.judged, [title])
+
+
+class AccessCopy(StoreCase):
+    def test_usage_allowance_cannot_be_reported_as_double_spending(self):
+        import json
+        from newsbot.llm import DeepSeek, LLMError
+        editor = DeepSeek(api_key="test", store=self.store, profile="Лимиты")
+        editor._resolved = "test"
+        item = dict(uid="quota", source_group="media", title="Anthropic doubles Claude usage for Pro",
+                    summary="Your usage goes twice as far on Pro.", url="https://example.org/news")
+        answer = judged(9, title_ru="На тарифе Pro изменились лимиты Claude")
+        for text in ("Anthropic удваивает расход квоты Claude на тарифе Pro.",
+                     "Использование расходуется вдвое медленнее."):
+            with patch.object(editor, "_chat", return_value=(json.dumps(dict(answer, summary_ru=text)), 10, 4)):
+                with self.assertRaises(LLMError):
+                    editor.judge(item)
+        correct = dict(answer, summary_ru="На тарифе Pro теперь доступно вдвое больше работы с Claude.")
+        with patch.object(editor, "_chat", return_value=(json.dumps(correct), 10, 4)):
+            self.assertEqual(editor.judge(item)["summary_ru"], correct["summary_ru"])
+
+    def test_discussion_headline_is_not_supplemented_by_claims_in_the_url_slug(self):
+        import json
+        from newsbot.llm import DeepSeek
+        editor = DeepSeek(api_key="test", profile="Новости")
+        editor._resolved = "test"
+        item = dict(uid="tip", source_group="community", source="hn_new", title="Streamer clones a game",
+                    summary="", url="https://games.example/reaction-not-in-the-headline")
+        with patch.object(editor, "_chat", return_value=(json.dumps(judged(4)), 10, 4)) as chat:
+            editor.judge(item)
+        prompt = chat.call_args.args[0][1]["content"]
+        self.assertIn("games.example", prompt)
+        self.assertNotIn("reaction-not-in-the-headline", prompt)

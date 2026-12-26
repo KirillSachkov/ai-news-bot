@@ -169,6 +169,10 @@ def article_copy(item, verdict=None):
             or len(paragraphs) > 2 or any(len(p) > 700 or p.strip('«». ').casefold() == title.strip(". ").casefold()
                                          for p in paragraphs)):
         return None
+    if events.doubled_allowance(item) and re.search(
+            r"удв\w* (?:расход|списани)|(?:расход|списани)\w* (?:квот|лимит|вдвое|удв)",
+            " ".join([title, *paragraphs]), re.I):
+        return None
     if (item.get("extra") or {}).get("author_article"):
         excerpts = article_excerpts(item, verdict)
         if not supported(" ".join([title, *paragraphs]), excerpts):

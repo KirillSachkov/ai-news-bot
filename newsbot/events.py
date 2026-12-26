@@ -305,6 +305,11 @@ def quota_change(item):
     return None
 
 
+def doubled_allowance(item):
+    """Distinguish a provider doubling access from reported consumption."""
+    return bool(re.search(r"\bdouble[sd]\b", item.get("title") or "", re.I) and quota_change(item))
+
+
 def general_reset(change):
     detail = change["detail"].casefold()
     return detail in ("", " для всех", " для всех пользователей", " for everyone",

@@ -110,6 +110,10 @@ AUTHOR_BRIEF = """
 Перед ответом оставь в title_ru и summary_ru только одну тему. Начни с одного самостоятельного предложения с главным результатом и его границами. Дальше только необходимые пояснения и оговорки. Срок выполнения плана и горизонт плана различай. Отказ от долгосрочных планов нельзя называть отказом от планирования даже в заголовке. Слово «пыталась» обязательно для attempted to, попытка не доказывает успех. Проверь каждую цифру в тексте и заголовке по excerpts. Если число записано словами в оригинале, сохрани запись словами. Удали неподтверждённое предложение целиком.
 """
 
+ALLOWANCE_BRIEF = """
+Поставщик расширил доступ. Для «doubles usage» и «usage goes twice as far» используй формулировку «на том же тарифе доступно вдвое больше работы». Укажи только продукт, названные тарифы, даты и отдельно состоявшийся сброс, если он прямо указан. Один абзац. Не добавляй предположений о способе расчёта и пояснений о недостающих сведениях.
+"""
+
 USER_TEMPLATE = """Сейчас UTC: {today}
 Источник: {source} ({group})
 Заголовок: {title}
@@ -326,7 +330,7 @@ class DeepSeek:
         are hashed: a verdict formed under an older profile carries a different
         tag and the pipeline asks again instead of trusting it.
         """
-        blob = ("%s\n%s\n%s\n%s" % (self.provider, self.model, self.system_prompt() + AUTHOR_BRIEF, self.base_url)).encode("utf-8")
+        blob = ("%s\n%s\n%s\n%s" % (self.provider, self.model, self.system_prompt() + AUTHOR_BRIEF + ALLOWANCE_BRIEF, self.base_url)).encode("utf-8")
         return hashlib.sha1(blob).hexdigest()[:8]
 
     def cached(self, uid):
@@ -506,6 +510,14 @@ class DeepSeek:
         published = item.get("published") or "n/a"
         if extra.get("date_precision") == "day":
             published = published[:10]
+        link = item.get("url") or ""
+        bare_tip = (group or item.get("source_group")) == "community" and not (item.get("summary") or "").strip()
+        if bare_tip:
+            from urllib.parse import urlsplit
+            try:
+                link = urlsplit(link).hostname or ""
+            except ValueError:
+                link = ""
         prompt = USER_TEMPLATE.format(
             today=_now().isoformat(timespec="minutes"),
             source=item.get("source", ""), group=group or item.get("source_group", ""),
@@ -516,18 +528,22 @@ class DeepSeek:
                                    (item.get("extra") or {}).get("growth_hours")))
                    if (item.get("extra") or {}).get("growth_delta") else "не измерен",
             summary=(item.get("summary") or "")[:6000 if extra.get("author_article") else 1200],
-            context_note=("Авторская статья. Фрагменты из ленты." if extra.get("author_article") else
+            context_note=("Только заголовок обсуждения. Атрибутируй сообщение площадке." if bare_tip else
+                          "Авторская статья. Фрагменты из ленты." if extra.get("author_article") else
                           "Текст поста сокращён; не домысливай отсутствующие подробности."
                           if (item.get("extra") or {}).get("summary_truncated")
                           else "Доступное описание источника; полного материала может не быть."),
-            url=item.get("url") or "",
+            url=link,
         )
         client = self
         if extra.get("author_article"):
             from copy import copy
             client = copy(self)
             client.max_tokens = max(1000, self.max_tokens)
+        from .events import doubled_allowance
         brief = self.system_prompt()
+        if doubled_allowance(item):
+            brief += ALLOWANCE_BRIEF
         if extra.get("author_article"):
             brief += AUTHOR_BRIEF
         content, tokens_in, tokens_out = client._chat([
